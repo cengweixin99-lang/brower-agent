@@ -19,10 +19,8 @@ if (command === "install") {
     "chromium",
     "--no-shell",
   ];
-} else if (command === "smoke" || command === "smoke-web") {
-  args = [join(root, "packages", "browser", "scripts", `${command}.ts`)];
 } else {
-  throw new Error("Expected install, smoke, or smoke-web.");
+  throw new Error("Expected install.");
 }
 const result = spawnSync(process.execPath, args, {
   cwd: root,

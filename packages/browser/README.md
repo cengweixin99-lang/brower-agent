@@ -1,5 +1,7 @@
-# browser
+# Browser
 
-Playwright exports and `BrowserSessions`, an in-memory owner of persistent contexts and pages used only by browser-worker. Session open is idempotent and close also cancels a pending initial navigation. Durable admission, leases, network policy and release acknowledgement are enforced by the gateway and persistence layer.
+`@pba/browser/workbench` 提供 WorkspacePage 和浏览器适配；生产执行只由 browser-worker 网关调用。`observations.ts` 管理有界页面感知与目标引用，`chat-page.ts` / `chatgpt-page.ts` 管理逐轮发送和回复证据，pointer/scroll 提供页面交互原语。
 
-P04 adds bounded page/frame observations, viewport screenshots and live element reference validation. Navigations, observed DOM mutations and hidden targets invalidate references; historical snapshots cannot restore live handles. P05 adds native browser actions through the gateway, with live target validation and bounded execution. Page scripts and network writes remain disabled; form submission is denied. `pnpm test:sessions` exercises real Chromium exclusively through the gateway. See [sessions](../../docs/runtime-sessions.md), [observations](../../docs/runtime-observations.md) and [actions](../../docs/runtime-actions.md).
+每个对话拥有独立页面；Profile 由网关/桌面管理。结束 Run 不关闭网页。动态页面支持 JavaScript，网络在工作区 origin 白名单内由 Chromium 处理，不经过旧响应缓冲代理。
+
+`pnpm test:browser` 验证感知和原语；`pnpm test:runtime` / `pnpm test:desktop` 验证当前网关集成。详见 [实现索引](../../docs/architecture.md)。

@@ -114,14 +114,14 @@ Figma MCP 返回 Starter 套餐调用上限，改用 Chrome 中的 Figma 编辑�
 
 ### 已保留的画板与行为
 
-| 画板 | 节点 | 实际修改 |
-| --- | --- | --- |
-| Stopped / Thinking | `41:4032` | 保留 00:01、Step 1、新标签页和原有计划；来源标记 Not started；提供 Run again 与 New Task |
-| Stopped / Searching | `41:3798` | 保留 00:05、Step 2、Google 搜索页和搜索记录；明确未打开定价页；提供 Run again 与 New Task |
-| Publishing / Submitting | `41:4266` | 单次提交中反馈；阻止重复发布；保留报告预览入口；延时进入模拟发布完成 |
-| Publishing / Failed | `41:4650` | 演示发送前连接失败、未创建页面、报告已保留；Retry publishing 回到提交中 |
-| Publishing / Result unknown | `41:4458` | 演示响应未确认、可能已创建页面；先 Check status，当前示例核对结果为已发布 |
-| Report / Full preview | `41:4843` | 完整比较表、建议和来源；只读；Back 返回进入预览前的页面 |
+| 画板                        | 节点      | 实际修改                                                                                  |
+| --------------------------- | --------- | ----------------------------------------------------------------------------------------- |
+| Stopped / Thinking          | `41:4032` | 保留 00:01、Step 1、新标签页和原有计划；来源标记 Not started；提供 Run again 与 New Task  |
+| Stopped / Searching         | `41:3798` | 保留 00:05、Step 2、Google 搜索页和搜索记录；明确未打开定价页；提供 Run again 与 New Task |
+| Publishing / Submitting     | `41:4266` | 单次提交中反馈；阻止重复发布；保留报告预览入口；延时进入模拟发布完成                      |
+| Publishing / Failed         | `41:4650` | 演示发送前连接失败、未创建页面、报告已保留；Retry publishing 回到提交中                   |
+| Publishing / Result unknown | `41:4458` | 演示响应未确认、可能已创建页面；先 Check status，当前示例核对结果为已发布                 |
+| Report / Full preview       | `41:4843` | 完整比较表、建议和来源；只读；Back 返回进入预览前的页面                                   |
 
 - Linear、Asana、Notion 暂停页的工具状态由 Executing 改为 Paused。Thinking、Searching、Browsing 的暂停活动文案也与暂停状态对齐；尚未增加独立 Pausing 过渡状态。
 - 搜索暂停历史页 `8:7763` 的首行耗时改为 00:05；会话页 `8:7989` 改为一个 Google 搜索标签，移除提前出现的 Asana、Notion 标签卡片。
@@ -141,16 +141,16 @@ Figma MCP 返回 Starter 套餐调用上限，改用 Chrome 中的 Figma 编辑�
 
 ### 第一轮结束时仍未完成的内容
 
-| 评审项 | 当前剩余工作 |
-| --- | --- |
-| R01 | Pausing 过渡状态及当前工具动作结束规则 |
-| R02 | Browsing、Linear、Asana、Notion 的独立停止现场和记录；当前后期 Stop 仍使用原有通用停止页 |
-| R03 | 新增停止/发布状态的侧边导航仍继承原画板上下文，跨页可能回到暂停或审批；其他阶段的时间、页签仍需核对；New Task 最近任务仍可能显示 Running |
-| R04 | 历史筛选、分页、无结果、详情切换、失败任务详情与恢复、完整执行记录 |
-| R05 | 模板差异、空输入校验、模型与会话选择器、创建中和创建失败 |
-| R06 | 追加指令的输入/发送/接收/失败、Screenshot 和 DOM Inspector 的内容与异常反馈 |
-| R07 | 结果核对的其他结局；发布后打开链接、复制链接和导出；发布状态跨页一致性 |
-| R08 | 会话连接中、失败、失效、占用、无会话，以及停止使用中会话的处理 |
+| 评审项 | 当前剩余工作                                                                                                                             |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| R01    | Pausing 过渡状态及当前工具动作结束规则                                                                                                   |
+| R02    | Browsing、Linear、Asana、Notion 的独立停止现场和记录；当前后期 Stop 仍使用原有通用停止页                                                 |
+| R03    | 新增停止/发布状态的侧边导航仍继承原画板上下文，跨页可能回到暂停或审批；其他阶段的时间、页签仍需核对；New Task 最近任务仍可能显示 Running |
+| R04    | 历史筛选、分页、无结果、详情切换、失败任务详情与恢复、完整执行记录                                                                       |
+| R05    | 模板差异、空输入校验、模型与会话选择器、创建中和创建失败                                                                                 |
+| R06    | 追加指令的输入/发送/接收/失败、Screenshot 和 DOM Inspector 的内容与异常反馈                                                              |
+| R07    | 结果核对的其他结局；发布后打开链接、复制链接和导出；发布状态跨页一致性                                                                   |
+| R08    | 会话连接中、失败、失效、占用、无会话，以及停止使用中会话的处理                                                                           |
 
 前端实施时应以这里的保留清单为本轮新增依据。原始 `manifest.json` 和精确参数 JSON 保持读取时快照，未声称已同步新增节点的完整精确参数。
 
@@ -232,18 +232,18 @@ Thinking、Searching、Browsing、Collection 分别有停止后的 History、Ses
 
 #### 新增与调整
 
-| 范围 | 节点与实际行为 |
-| --- | --- |
-| 创建中、创建失败 | Creating `49:12105`、Failed `49:12111`、独立 Creation failure 场景 `49:12121`；失败保留草稿，Retry 经 Creating 进入执行，取消可退出。异常场景已扩为 1440 × 1000，避免弹窗被原 912 × 206 画幅裁切 |
-| 创建依赖异常 | No available session `49:12147`、Session occupied `49:12152`、Model unavailable `49:12159`，各有独立演示起点与返回示例草稿的入口；这些不是根据真实模型或会话状态动态触发的校验 |
-| 模板区分 | Comparison draft `49:12315`；Extract preview `49:12300`、Form preview `49:12305`、Summary preview `49:12310`。七个新任务页的后三类卡片标为 Preview only，并打开各自示例，不再跳到研究提示；研究与对比仍使用同一产品研究执行主线 |
-| 个人会话规则 | Session stop rule `49:12100`，20 个会话说明卡片接入：Personal 暂不允许手动断开；停止任务释放占用，浏览器保持连接；暂停仍持有占用 |
-| 连接失败场景 | Scenario / Connection failure `49:12166`，接入已有 Connection failed → Connecting → Review application → Application submitted；修正标题热点与按钮目标，保留原失败记录 |
-| 完成筛选分页 | 20 条分支 Page 2 `49:12361`、Page 3 `49:13031`；21 条分支 Page 2 `49:12584`、Page 3 `49:12807`。两种首屏改为 1/3，分别展示 6 + 8 + 6 和 6 + 8 + 7 条；通过浮层返回保留任务上下文 |
-| 失败记录 | CRM permission denied `49:13244`、Inventory timeout `49:13250`。失败列表三种原因分别有记录；20 个主历史页的 CRM 行也接入记录。权限失败不声称已修改联系人，超时明确发生在读取阶段，没有发出更新请求 |
-| 查询与支持范围 | History query rules `49:13266`：当前演示只支持近 30 天，采用工作区时区，Paused / Awaiting approval 不计入 Running。主历史及后续分页接入日期反馈，九个分页/筛选面板补搜索空结果入口；Clear search 保留其他上下文 |
-| 未开放能力 | Advanced features unavailable `49:13271`：附件、定时和高级会话管理暂未启用。七个新任务页的附件/定时区域，以及研究与对比草稿的附件区域已接入反馈；不能据此声称全部遗留侧栏入口均已补齐 |
-| 提交中回访 | 实测发现 Figma 的 After delay 在浮层打断后不会继续自动完成。Submitting 因此补 Check status，只读核对同一次发布；Checking 补 Cancel check，返回 Result unknown，避免停在处理中无出口，或通过重发解决卡住 |
+| 范围             | 节点与实际行为                                                                                                                                                                                                                  |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 创建中、创建失败 | Creating `49:12105`、Failed `49:12111`、独立 Creation failure 场景 `49:12121`；失败保留草稿，Retry 经 Creating 进入执行，取消可退出。异常场景已扩为 1440 × 1000，避免弹窗被原 912 × 206 画幅裁切                                |
+| 创建依赖异常     | No available session `49:12147`、Session occupied `49:12152`、Model unavailable `49:12159`，各有独立演示起点与返回示例草稿的入口；这些不是根据真实模型或会话状态动态触发的校验                                                  |
+| 模板区分         | Comparison draft `49:12315`；Extract preview `49:12300`、Form preview `49:12305`、Summary preview `49:12310`。七个新任务页的后三类卡片标为 Preview only，并打开各自示例，不再跳到研究提示；研究与对比仍使用同一产品研究执行主线 |
+| 个人会话规则     | Session stop rule `49:12100`，20 个会话说明卡片接入：Personal 暂不允许手动断开；停止任务释放占用，浏览器保持连接；暂停仍持有占用                                                                                                |
+| 连接失败场景     | Scenario / Connection failure `49:12166`，接入已有 Connection failed → Connecting → Review application → Application submitted；修正标题热点与按钮目标，保留原失败记录                                                          |
+| 完成筛选分页     | 20 条分支 Page 2 `49:12361`、Page 3 `49:13031`；21 条分支 Page 2 `49:12584`、Page 3 `49:12807`。两种首屏改为 1/3，分别展示 6 + 8 + 6 和 6 + 8 + 7 条；通过浮层返回保留任务上下文                                                |
+| 失败记录         | CRM permission denied `49:13244`、Inventory timeout `49:13250`。失败列表三种原因分别有记录；20 个主历史页的 CRM 行也接入记录。权限失败不声称已修改联系人，超时明确发生在读取阶段，没有发出更新请求                              |
+| 查询与支持范围   | History query rules `49:13266`：当前演示只支持近 30 天，采用工作区时区，Paused / Awaiting approval 不计入 Running。主历史及后续分页接入日期反馈，九个分页/筛选面板补搜索空结果入口；Clear search 保留其他上下文                 |
+| 未开放能力       | Advanced features unavailable `49:13271`：附件、定时和高级会话管理暂未启用。七个新任务页的附件/定时区域，以及研究与对比草稿的附件区域已接入反馈；不能据此声称全部遗留侧栏入口均已补齐                                           |
+| 提交中回访       | 实测发现 Figma 的 After delay 在浮层打断后不会继续自动完成。Submitting 因此补 Check status，只读核对同一次发布；Checking 补 Cancel check，返回 Result unknown，避免停在处理中无出口，或通过重发解决卡住                         |
 
 #### 新增实际验证
 

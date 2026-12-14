@@ -11,24 +11,33 @@ importers:
       '@biomejs/biome':
         specifier: 2.6.6
         version: 2.6.6
+      '@pba/diagnostics':
+        specifier: workspace:*
+        version: link:packages/diagnostics
       '@types/node':
         specifier: 24.10.0
         version: 24.10.0
+      electron:
+        specifier: 45.3.2
+        version: 45.3.2(supports-color@8.1.1)
       typescript:
         specifier: 7.0.2
         version: 7.0.2
 
   apps/api:
     dependencies:
-      '@pba/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
       '@pba/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@pba/diagnostics':
+        specifier: workspace:*
+        version: link:../../packages/diagnostics
       '@pba/persistence':
         specifier: workspace:*
         version: link:../../packages/persistence
+      '@pba/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
       '@temporalio/client':
         specifier: 1.25.0
         version: 1.25.0(long@5.3.2)(protobufjs@8.8.1)
@@ -44,18 +53,27 @@ importers:
       '@pba/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
-      '@pba/credentials':
+      '@pba/diagnostics':
         specifier: workspace:*
-        version: link:../../packages/credentials
+        version: link:../../packages/diagnostics
       '@pba/persistence':
         specifier: workspace:*
         version: link:../../packages/persistence
       '@pba/policy':
         specifier: workspace:*
         version: link:../../packages/policy
+      '@pba/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
       fastify:
         specifier: 5.12.8
         version: 5.12.8
+
+  apps/desktop:
+    dependencies:
+      '@pba/diagnostics':
+        specifier: workspace:*
+        version: link:../../packages/diagnostics
 
   apps/web:
     dependencies:
@@ -90,12 +108,18 @@ importers:
       '@pba/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
-      '@pba/credentials':
+      '@pba/diagnostics':
         specifier: workspace:*
-        version: link:../../packages/credentials
+        version: link:../../packages/diagnostics
       '@pba/persistence':
         specifier: workspace:*
         version: link:../../packages/persistence
+      '@pba/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      '@temporalio/activity':
+        specifier: 1.25.0
+        version: 1.25.0(long@5.3.2)(protobufjs@8.8.1)
       '@temporalio/client':
         specifier: 1.25.0
         version: 1.25.0(long@5.3.2)(protobufjs@8.8.1)
@@ -110,10 +134,10 @@ importers:
     dependencies:
       '@earendil-works/pi-agent-core':
         specifier: 1.5.1
-        version: 1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(ws@8.22.2)
+        version: 1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(undici@7.30.2)(ws@8.22.2)
       '@earendil-works/pi-ai':
         specifier: 1.5.1
-        version: 1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(ws@8.22.2)
+        version: 1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(undici@7.30.2)(ws@8.22.2)
       '@pba/contracts':
         specifier: workspace:*
         version: link:../contracts
@@ -123,19 +147,32 @@ importers:
       '@pba/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@pba/policy':
+        specifier: workspace:*
+        version: link:../policy
       playwright:
         specifier: 1.65.0
         version: 1.65.0
 
   packages/contracts: {}
 
-  packages/credentials: {}
+  packages/diagnostics:
+    dependencies:
+      fastify:
+        specifier: 5.12.8
+        version: 5.12.8
 
   packages/persistence:
     dependencies:
       '@pba/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@pba/diagnostics':
+        specifier: workspace:*
+        version: link:../diagnostics
+      '@pba/runtime':
+        specifier: workspace:*
+        version: link:../runtime
       pg:
         specifier: 8.23.1
         version: 8.23.1
@@ -146,7 +183,11 @@ importers:
 
   packages/policy: {}
 
-  packages/telemetry: {}
+  packages/runtime:
+    dependencies:
+      '@pba/contracts':
+        specifier: workspace:*
+        version: link:../contracts
 
 packages:
 
@@ -328,6 +369,14 @@ packages:
   '@earendil-works/pi-telemetry@1.5.1':
     resolution: {integrity: sha512-uFi8XzG10gMgz9LggOlQW4CvEe/t1wZ6bwLChx36rmyZE7ogg/jHKTGekG73o6Rkwxi0bqE2AnTk+RZ4GmYQ2w==}
     engines: {node: '>=22.19.0'}
+
+  '@electron-internal/extract-zip@1.0.8':
+    resolution: {integrity: sha512-8iajeLFbzNwM0m3AsQZSZgYREWglAImyGvvFSWU34FgMW8sHlzdwj9QKvv9dgN7jMP591EFUF/sLOC3Jl9YIjQ==}
+    engines: {node: '>=22.12.0'}
+
+  '@electron/get@5.1.0':
+    resolution: {integrity: sha512-3kSBtG8ObcTVfXanm5vVJ6UnBLEVmVsRk1M+vGqCuMBV+XLCbJYuWQful+yIy0GQDsSlK0kHEriEHn7SPk4EnA==}
+    engines: {node: '>=22.12.0'}
 
   '@fastify/ajv-compiler@4.0.7':
     resolution: {integrity: sha512-VP0yIfwlc1ohj733keYDqyHm1VWeP9VQxYomunhr90jkC4aNNibbkrRiaNgPgqj1ORxUenILR4qzA/ppYBNAtQ==}
@@ -1153,12 +1202,21 @@ packages:
   electron-to-chromium@1.5.478:
     resolution: {integrity: sha512-pftG+ma5Lm8O6/p45bhYT6StBN5ziQymaRzmCZwFl8DwWHKPPD93FdOmP1aqftcepolQYvrcyTLa17kE8Yf+jg==}
 
+  electron@45.3.2:
+    resolution: {integrity: sha512-bPO0MMvJCdKdPfXgd3ES8zupu+ocr6XmSuRGwyZazTiigTz8jE7rwukSkck0iomS6UZeFuCwzu0uanMD/D34uw==}
+    engines: {node: '>= 22.12.0'}
+    hasBin: true
+
   emoji-regex@8.0.0:
     resolution: {integrity: sha512-MSjYzcWNOA0ewAHpz0MxpYFvwg6yjy1NG3xteoqz644VCo/RPgnr1/GGt+ic3iJTzQ8Eu3TdM14SawnVUmGE6A==}
 
   enhanced-resolve@5.26.1:
     resolution: {integrity: sha512-PPnnSJq3azKOIewXR/uppBV/6h98dprBJ/WaQ9Qgj10xX1lJLNfg+XShpbsrSqcDSy2yYYyhfXM1wWhftqgyzw==}
     engines: {node: '>=10.13.0'}
+
+  env-paths@3.0.0:
+    resolution: {integrity: sha512-dtJUTepzMW3Lm/NPxRf3wP4642UWhjL2sQxc+ym2YMj1m/H2zDNQOlezafzkHwn6sMstjHTwG6iQQsctDW/b1A==}
+    engines: {node: ^12.20.0 || ^14.13.1 || >=16.0.0}
 
   es-module-lexer@2.3.2:
     resolution: {integrity: sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw==}
@@ -1614,6 +1672,10 @@ packages:
   process-warning@5.1.1:
     resolution: {integrity: sha512-oCkNVj4OKnKEcocVBcDfiIugN1/cE6rgfT3nCtzeqZPA8+rIxMaQ0xXzIkGP8Gj2qUaP1UR7uhJ1VD8lUCpzCg==}
 
+  progress@2.0.3:
+    resolution: {integrity: sha512-7PiHtLll5LdnKIMw100I+8xJXR5gW2QwWYkT6iJva0bXitZKa/XMrSbdmg3r2Xnaidz9Qumd0VPaMrZlF9V9sA==}
+    engines: {node: '>=0.4.0'}
+
   protobufjs@7.6.6:
     resolution: {integrity: sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==}
     engines: {node: '>=12.0.0'}
@@ -1754,6 +1816,10 @@ packages:
     resolution: {integrity: sha512-Y38VPSHcqkFrCpFnQ9vuSXmquuv5oXOKpGeT6aGrr3o3Gc9AlVa6JBfUSOCnbxGGZF+/0ooI7KrPuUSztUdU5A==}
     engines: {node: '>=8'}
 
+  sumchecker@3.0.1:
+    resolution: {integrity: sha512-MvjXzkz/BOfyVDkG0oFOtBxHX2u3gKbMHIF/dXblZsgD3BWOFLmHovIpZY7BykJdAjcqRCBi1WYBNdEC9yI7vg==}
+    engines: {node: '>= 8.0'}
+
   supports-color@8.1.1:
     resolution: {integrity: sha512-MpUEN2OodtUzxvKQl72cUF7RQ5EiHsGvSsVG0ia9c5RbWGL2CI4C7EpPS8UTBIplnlzZiNuV56w+FuNxy3ty2Q==}
     engines: {node: '>=10'}
@@ -1810,6 +1876,10 @@ packages:
 
   undici-types@7.16.0:
     resolution: {integrity: sha512-Zz+aZWSj8LE6zoxD+xrjh4VfkIG8Ya6LvYkZqtUQGJPZjYl53ypCaUwWqo7eI0x66KBGeRo+mlBEkMSeSZ38Nw==}
+
+  undici@7.30.2:
+    resolution: {integrity: sha512-mLyPQnHwUxaM/rideoK/+KL8DaAJLRl4aBCfmX444aCSLnIaomqPLtNRe2jdCYcsk5wZzXrDIQC8ZeYNRAYyIA==}
+    engines: {node: '>=20.18.1'}
 
   unionfs@4.6.0:
     resolution: {integrity: sha512-fJAy3gTHjFi5S3TP5EGdjs/OUMFFvI/ady3T8qVuZfkv8Qi8prV/Q8BuFEgODJslhZTT2z2qdD2lGdee9qjEnA==}
@@ -2155,9 +2225,9 @@ snapshots:
   '@biomejs/cli-win32-x64@2.6.6':
     optional: true
 
-  '@earendil-works/pi-agent-core@1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(ws@8.22.2)':
+  '@earendil-works/pi-agent-core@1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(undici@7.30.2)(ws@8.22.2)':
     dependencies:
-      '@earendil-works/pi-ai': 1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(ws@8.22.2)
+      '@earendil-works/pi-ai': 1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(undici@7.30.2)(ws@8.22.2)
       '@earendil-works/pi-schema': 1.5.1
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -2172,7 +2242,7 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(ws@8.22.2)':
+  '@earendil-works/pi-ai@1.5.1(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(supports-color@8.1.1)(undici@7.30.2)(ws@8.22.2)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
@@ -2182,7 +2252,7 @@ snapshots:
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0(supports-color@8.1.1)
       https-proxy-agent: 9.1.0(supports-color@8.1.1)
-      openai: 7.19.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(ws@8.22.2)
+      openai: 7.19.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@7.30.2)(ws@8.22.2)
       partial-json: 0.1.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -2200,6 +2270,21 @@ snapshots:
   '@earendil-works/pi-schema@1.5.1': {}
 
   '@earendil-works/pi-telemetry@1.5.1': {}
+
+  '@electron-internal/extract-zip@1.0.8': {}
+
+  '@electron/get@5.1.0(supports-color@8.1.1)':
+    dependencies:
+      debug: 4.4.3(supports-color@8.1.1)
+      env-paths: 3.0.0
+      graceful-fs: 4.2.11
+      progress: 2.0.3
+      semver: 7.8.6
+      sumchecker: 3.0.1(supports-color@8.1.1)
+    optionalDependencies:
+      undici: 7.30.2
+    transitivePeerDependencies:
+      - supports-color
 
   '@fastify/ajv-compiler@4.0.7':
     dependencies:
@@ -2932,12 +3017,22 @@ snapshots:
 
   electron-to-chromium@1.5.478: {}
 
+  electron@45.3.2(supports-color@8.1.1):
+    dependencies:
+      '@electron-internal/extract-zip': 1.0.8
+      '@electron/get': 5.1.0(supports-color@8.1.1)
+      '@types/node': 24.10.0
+    transitivePeerDependencies:
+      - supports-color
+
   emoji-regex@8.0.0: {}
 
   enhanced-resolve@5.26.1:
     dependencies:
       graceful-fs: 4.2.11
       tapable: 2.3.3
+
+  env-paths@3.0.0: {}
 
   es-module-lexer@2.3.2: {}
 
@@ -3236,10 +3331,11 @@ snapshots:
 
   on-exit-leak-free@2.1.2: {}
 
-  openai@7.19.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(ws@8.22.2):
+  openai@7.19.0(@aws-sdk/credential-provider-node@3.972.95)(@smithy/signature-v4@5.7.5)(undici@7.30.2)(ws@8.22.2):
     optionalDependencies:
       '@aws-sdk/credential-provider-node': 3.972.95
       '@smithy/signature-v4': 5.7.5
+      undici: 7.30.2
       ws: 8.22.2
 
   p-retry@4.6.2:
@@ -3331,6 +3427,8 @@ snapshots:
       xtend: 4.0.2
 
   process-warning@5.1.1: {}
+
+  progress@2.0.3: {}
 
   protobufjs@7.6.6:
     dependencies:
@@ -3465,6 +3563,12 @@ snapshots:
     dependencies:
       ansi-regex: 5.0.1
 
+  sumchecker@3.0.1(supports-color@8.1.1):
+    dependencies:
+      debug: 4.4.3(supports-color@8.1.1)
+    transitivePeerDependencies:
+      - supports-color
+
   supports-color@8.1.1:
     dependencies:
       has-flag: 4.0.0
@@ -3531,6 +3635,9 @@ snapshots:
       '@typescript/typescript-win32-x64': 7.0.2
 
   undici-types@7.16.0: {}
+
+  undici@7.30.2:
+    optional: true
 
   unionfs@4.6.0:
     dependencies:

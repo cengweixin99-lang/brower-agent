@@ -1,3 +1,13 @@
-# docs/runbooks
+# 本机运行排查
 
-Operational procedures will be added as services are implemented.
+启动使用 `pnpm dev:desktop`；只演示本地网页使用 `pnpm dev:workbench`。两者默认端口相同，先关闭上一桌面再切换。自动测试会使用独立端口，无需关闭日常桌面。
+
+- 启动时身份未出现：界面自动重试健康、身份、对话请求。连接恢复前新建按钮禁用，不会创建替代身份。检查 `.data/workbench-desktop/api.log` 以及 PostgreSQL/Temporal 是否可用。
+- 模型配置：`pnpm model:check` 只检查本地配置，不发请求。修改配置后重启桌面；未经授权保持 `PBA_ALLOW_MODEL_CALLS=false`。
+- 登录或验证码：等待人工接管完成，在原生网页处理，再显式继续；不要把密码或验证码发到聊天。
+- 运行停止或结束：当前网页保留，可继续输入需求；不要通过清空 Profile 修复任务错误。
+- 网关重连：等待当前进程隔离。页面保留时不会重新加载；浏览器实例死亡后只恢复地址和可持久登录资料，界面提示 DOM/草稿可能丢失。
+- 未知提交：核对页面和服务端结果，记录核实结论后继续；不能直接重复提交。
+- 本地回归失败：查看 `.data/evals/latest.json` 对应组日志，再按 [测试说明](../testing.md) 定向复跑。
+
+普通日志不得输出完整提示词、表单内容、Cookie、OAuth URL 或 Key；分享诊断前只保留错误分类及关联 ID。不要删除 `.data`、数据库卷或浏览器资料作为常规重试手段。

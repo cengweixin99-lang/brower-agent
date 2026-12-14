@@ -4,7 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./runtime": "./src/runtime/index.ts"
-  }
+    "./preview": "./src/workbench/preview.ts",
+    "./draft": "./src/workbench/draft.ts",
+    "./workbench": "./src/workbench/index.ts",
+    "./observation": "./src/observation/index.ts"
+  },
+  "dependencies": {}
 }

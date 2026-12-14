@@ -4,15 +4,16 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --env-file=../../.env --watch src/main.ts",
-    "start": "node --env-file=../../.env src/main.ts"
+    "dev": "node --env-file=../../.env --watch src/workbench/main.ts",
+    "start": "node --env-file=../../.env src/workbench/main.ts"
   },
   "dependencies": {
+    "@pba/diagnostics": "workspace:*",
     "fastify": "5.12.8",
     "@pba/browser": "workspace:*",
     "@pba/contracts": "workspace:*",
     "@pba/policy": "workspace:*",
-    "@pba/credentials": "workspace:*",
-    "@pba/persistence": "workspace:*"
+    "@pba/persistence": "workspace:*",
+    "@pba/runtime": "workspace:*"
   }
 }

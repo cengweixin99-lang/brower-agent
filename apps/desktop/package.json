@@ -1,0 +1,12 @@
+{
+  "name": "@pba/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@pba/diagnostics": "workspace:*"
+  },
+  "scripts": {
+    "dev": "node ../../scripts/desktop.mjs"
+  }
+}

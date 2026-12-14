@@ -1,0 +1,14 @@
+{
+  "name": "@pba/diagnostics",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./http": "./src/http.ts",
+    "./sink": "./src/sink.mjs"
+  },
+  "dependencies": {
+    "fastify": "5.12.8"
+  }
+}

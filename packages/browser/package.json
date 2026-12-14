@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": "./src/index.ts",
-  "scripts": {
-    "smoke": "node ../../scripts/browser.mjs smoke"
+  "exports": {
+    "./workbench": "./src/workbench.ts"
   },
   "dependencies": {
     "playwright": "1.65.0",
-    "@pba/contracts": "workspace:*"
+    "@pba/contracts": "workspace:*",
+    "@pba/policy": "workspace:*"
   }
 }
