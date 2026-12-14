@@ -1,9 +1,5 @@
-# persistence
+# Persistence
 
-Legacy capture persistence remains at `@pba/persistence`. `@pba/persistence/runtime` adds versioned/checksummed migrations, durable task/run state, exclusive browser sessions, idempotent stop commands, transactional events and an outbox. New and legacy execution share one local browser slot.
+`@pba/persistence/workbench` 实现 RuntimeStore 端口，负责 PostgreSQL 事务、记录校验和 workbench schema 迁移。状态转换、权限、预算及恢复决定属于 runtime/application，存储层不执行模型或浏览器动作。
 
-See [P03 lifecycle and recovery semantics](../../docs/runtime-sessions.md). Run `pnpm test:sessions` with the local database available. The outbox dispatcher is a later milestone; expired/orphaned sessions cannot be reclaimed without confirmed browser isolation.
-
-P04 migration 2 adds observation snapshots, screenshot metadata and the latest observation pointer. Their transaction validates current ownership, epoch, lease, running state and increasing sequence. Historical observations remain readable after stop; they are evidence, not live browser references. See [observation persistence](../../docs/runtime-observations.md).
-
-P05 migration 3 adds the action ledger: durable admission, request fingerprints and immutable receipts. Admission serializes with stop; unresolved or unknown actions prevent further actions. Duplicate IDs replay results, including after reconnect, without issuing another browser command. See [action semantics](../../docs/runtime-actions.md).
+仅使用 `wb_` 前缀 schema；不会加载旧采集表或解释旧检查点，不删除用户旧数据。Cookie 与 Profile 不写入业务表。回归通过 `pnpm test:runtime` 和 `pnpm test:recovery`，详见 [测试入口](../../docs/testing.md)。

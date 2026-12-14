@@ -9,12 +9,13 @@
     "pnpm": "11.25.0"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @pba/api --filter @pba/web --filter @pba/worker --filter @pba/browser-worker run dev",
-    "dev:api": "pnpm --filter @pba/api dev",
+    "dev": "pnpm dev:desktop",
+    "diagnose": "node scripts/diagnose.mjs",
+    "dev:api": "node --env-file=.env apps/api/src/workbench/main.ts",
     "dev:web": "pnpm --filter @pba/web dev",
-    "dev:worker": "pnpm --filter @pba/worker dev",
-    "dev:browser": "pnpm --filter @pba/browser-worker dev",
-    "check": "pnpm check:deps && biome check . && tsc --noEmit",
+    "dev:worker": "node --env-file=.env apps/worker/src/workbench/main.ts",
+    "dev:browser": "node --env-file=.env apps/browser-worker/src/workbench/main.ts",
+    "check": "pnpm check:deps && pnpm check:architecture && biome check . && tsc --noEmit && tsc -p apps/desktop/tsconfig.json --noEmit",
     "check:deps": "node scripts/check-deps.mjs",
     "format": "biome check --write .",
     "env:init": "node scripts/init-env.mjs",
@@ -22,19 +23,25 @@
     "infra:down": "docker compose --env-file .env -f infra/local/compose.yaml down",
     "infra:status": "docker compose --env-file .env -f infra/local/compose.yaml ps",
     "browser:install": "node scripts/browser.mjs install",
-    "smoke:browser": "node scripts/browser.mjs smoke",
-    "smoke:infra": "pnpm --filter @pba/worker smoke:infra",
-    "smoke:workflow": "pnpm --filter @pba/worker smoke:workflow",
-    "smoke:http": "node scripts/smoke-http.mjs",
-    "smoke:pi": "pnpm --filter @pba/agent smoke",
-    "smoke:web": "node scripts/browser.mjs smoke-web",
-    "test:tasks": "node --test apps/web/src/task-model.test.ts packages/agent/src/index.test.ts packages/policy/src/index.test.ts && node --env-file=.env --test packages/persistence/src/index.test.ts tests/task-loop.test.ts",
-    "test:foundation": "node --test packages/contracts/src/runtime/runtime.test.ts packages/contracts/src/runtime/observation.test.ts tests/fixtures/sites/demo.test.ts",
-    "test:sessions": "node --env-file=.env --test packages/persistence/src/runtime.test.ts tests/runtime-sessions.test.ts"
+    "model:check": "node --env-file=.env packages/agent/scripts/model-config.ts",
+    "model:list": "node packages/agent/scripts/model-config.ts --list",
+    "dev:desktop": "node --env-file=.env scripts/desktop.mjs",
+    "dev:workbench": "PBA_EXECUTION_MODE=mock node --env-file=.env scripts/workbench.mjs",
+    "test": "pnpm test:local",
+    "test:local": "node scripts/acceptance.mjs",
+    "test:unit": "node scripts/test-local.mjs unit",
+    "test:browser": "node scripts/test-local.mjs browser",
+    "test:runtime": "node scripts/test-local.mjs runtime",
+    "test:recovery": "node scripts/test-local.mjs recovery",
+    "test:desktop": "node scripts/test-local.mjs desktop",
+    "test:ui": "node scripts/test-local.mjs ui",
+    "check:architecture": "node scripts/check-architecture.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
+    "@pba/diagnostics": "workspace:*",
     "@types/node": "24.10.0",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "electron": "45.3.2"
   }
 }

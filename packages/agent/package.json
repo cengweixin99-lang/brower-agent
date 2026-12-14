@@ -3,13 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    "./workbench": "./src/pi/workbench.ts",
+    "./provider": "./src/pi/provider.ts",
+    "./testing": "./src/pi/testing.ts"
+  },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.5.1",
     "@earendil-works/pi-ai": "1.5.1",
     "@pba/contracts": "workspace:*"
-  },
-  "scripts": {
-    "smoke": "node scripts/smoke.ts"
   }
 }

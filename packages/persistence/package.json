@@ -4,12 +4,13 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./runtime": "./src/runtime.ts"
+    "./workbench": "./src/workbench/index.ts"
   },
   "dependencies": {
     "pg": "8.23.1",
-    "@pba/contracts": "workspace:*"
+    "@pba/contracts": "workspace:*",
+    "@pba/diagnostics": "workspace:*",
+    "@pba/runtime": "workspace:*"
   },
   "devDependencies": {
     "@types/pg": "8.23.1"

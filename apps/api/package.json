@@ -4,14 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --env-file=../../.env --watch src/main.ts",
-    "start": "node --env-file=../../.env src/main.ts"
+    "dev": "node --env-file=../../.env --watch src/workbench/main.ts",
+    "start": "node --env-file=../../.env src/workbench/main.ts"
   },
   "dependencies": {
+    "@pba/diagnostics": "workspace:*",
     "fastify": "5.12.8",
     "@pba/contracts": "workspace:*",
-    "@pba/agent": "workspace:*",
     "@pba/persistence": "workspace:*",
-    "@temporalio/client": "1.25.0"
+    "@temporalio/client": "1.25.0",
+    "@pba/runtime": "workspace:*"
   }
 }

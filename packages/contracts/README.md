@@ -1,5 +1,5 @@
-# contracts
+# Contracts
 
-Legacy capture DTOs remain at `@pba/contracts`. General Agent protocol version 1 is available at `@pba/contracts/runtime`: strict boundary parsers, task/run/step/action/observation types, pure lifecycle rules and recovery classification. No infrastructure dependencies or browser execution.
+`@pba/contracts/workbench` 定义当前产品实体、命令、动作和费用契约。`@pba/contracts/observation` 定义浏览器采集快照与目标引用校验，不包含旧任务生命周期协议。
 
-See [runtime contracts and migration plan](../../docs/runtime-contracts.md). Run `pnpm test:foundation` from the repository root. State helpers must be used under persistence transactions with trusted service facts; parsing is not authorization.
+契约解析不是授权。状态转换、归属与执行代次检查在 runtime 的事务用例中完成。`pnpm test:unit` 和 `pnpm test:runtime` 验证边界；见 [架构](../../docs/technical-architecture.md)。

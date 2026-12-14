@@ -4,18 +4,18 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --env-file=../../.env --watch src/main.ts",
-    "start": "node --env-file=../../.env src/main.ts",
-    "smoke:infra": "node --env-file=../../.env scripts/smoke-infra.ts",
-    "smoke:workflow": "node --env-file=../../.env scripts/smoke-workflow.ts"
+    "dev": "node --env-file=../../.env --watch src/workbench/main.ts",
+    "start": "node --env-file=../../.env src/workbench/main.ts"
   },
   "dependencies": {
+    "@pba/diagnostics": "workspace:*",
+    "@temporalio/activity": "1.25.0",
     "@temporalio/client": "1.25.0",
     "@temporalio/worker": "1.25.0",
     "@temporalio/workflow": "1.25.0",
     "@pba/agent": "workspace:*",
     "@pba/contracts": "workspace:*",
     "@pba/persistence": "workspace:*",
-    "@pba/credentials": "workspace:*"
+    "@pba/runtime": "workspace:*"
   }
 }
