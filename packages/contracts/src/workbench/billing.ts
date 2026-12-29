@@ -55,6 +55,7 @@ export interface CostSummary {
   usage: TokenUsage;
   requests: number;
   unknownRequests: number;
+  additionalRequests?: number;
   overrun: boolean;
 }
 export function nonnegative(value: unknown): number {
@@ -75,7 +76,13 @@ export function priceSchedule(value: unknown): PriceSchedule {
   if (v.currency !== "USD" && v.currency !== "CNY" && v.currency !== "TEST" && v.currency !== "TOKENS")
     throw new RuntimeError("invalid_currency", 400);
   const rates = tokenUsage(v.rates);
-  if (v.currency === "TOKENS" && Object.values(rates).some((rate) => rate !== 1_000_000))
+  if (
+    v.currency === "TOKENS" &&
+    (rates.input !== 1_000_000 ||
+      rates.output !== 1_000_000 ||
+      rates.cacheWrite !== 1_000_000 ||
+      (rates.cacheRead !== 1_000_000 && rates.cacheRead !== 100_000))
+  )
     throw new RuntimeError("invalid_token_budget_rate", 400);
   return {
     provider: text(v.provider, 200),

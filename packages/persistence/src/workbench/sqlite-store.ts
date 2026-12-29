@@ -6,10 +6,10 @@ import { type Records, RuntimeError, validateRecord } from "@pba/contracts/workb
 import { context, correlation, emit, errorFields, newContext, span } from "@pba/diagnostics";
 import type { RuntimeStore, Transaction } from "@pba/runtime";
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 function traced<T>(event: string, work: () => Promise<T>): Promise<T> {
-  const query = /^db\.(get|list|put)\./.test(event);
+  const query = /^db\.(get|list|put|delete)\./.test(event);
   return context() && (!query || process.env.PBA_TRACE_DB_QUERIES === "true")
     ? span("persistence", event, {}, work)
     : work();
@@ -33,6 +33,7 @@ const tables = [
   "commands",
   "outbox",
   "events",
+  "scheduledTasks",
 ] as const;
 
 const tableSet = new Set<string>(tables);
@@ -59,6 +60,7 @@ interface TableStatements {
   get: StatementSync;
   list: StatementSync;
   put: StatementSync;
+  delete: StatementSync;
 }
 
 class StatementCache {
@@ -79,6 +81,7 @@ class StatementCache {
       put: this.db.prepare(
         `INSERT INTO "${table}"(workspace_id, id, data) VALUES(?, ?, ?) ON CONFLICT(workspace_id, id) DO UPDATE SET data = excluded.data`,
       ),
+      delete: this.db.prepare(`DELETE FROM "${table}" WHERE workspace_id = ? AND id = ?`),
     };
     this.cache.set(table, prepared);
     return prepared;
@@ -154,6 +157,13 @@ class SqliteTransaction implements Transaction {
       );
     }
   }
+
+  async delete<K extends keyof Records>(table: K, id: string): Promise<boolean> {
+    return traced(`db.delete.${table}`, async () => {
+      const result = this.statements.forTable(table).delete.run(this.workspace, id);
+      return Number(result.changes) > 0;
+    });
+  }
 }
 
 interface TxToken {
@@ -207,10 +217,22 @@ export class SqliteWorkbenchStore implements RuntimeStore {
         const versionRow = this.db.prepare("SELECT version FROM workbench_schema").get() as
           | { version?: unknown }
           | undefined;
-        if (versionRow?.version !== SCHEMA_VERSION) {
-          throw new Error("Unsupported workbench schema");
+        if (versionRow?.version === SCHEMA_VERSION) {
+          return;
         }
-        return;
+        if (versionRow?.version === 6) {
+          this.db.exec(
+            [
+              `CREATE TABLE IF NOT EXISTS "scheduledTasks" (workspace_id TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, CHECK(json_extract(data, '$.id') = id AND json_extract(data, '$.workspaceId') = workspace_id), PRIMARY KEY(workspace_id, id));`,
+              `CREATE INDEX IF NOT EXISTS scheduled_tasks_due ON "scheduledTasks"(workspace_id, json_extract(data, '$.enabled'), json_extract(data, '$.nextRunAt'));`,
+              `DROP TABLE workbench_schema;`,
+              `CREATE TABLE workbench_schema(version INTEGER PRIMARY KEY CHECK(version = ${SCHEMA_VERSION}));`,
+              `INSERT INTO workbench_schema(version) VALUES (${SCHEMA_VERSION});`,
+            ].join(" "),
+          );
+          return;
+        }
+        throw new Error("Unsupported workbench schema");
       }
 
       this.db.exec(
@@ -242,6 +264,7 @@ export class SqliteWorkbenchStore implements RuntimeStore {
           `CREATE UNIQUE INDEX one_tool_action ON actions(workspace_id, "runId", json_extract(data, '$.toolCallId'));`,
           `CREATE UNIQUE INDEX message_sequence ON messages(workspace_id, "conversationId", CAST(json_extract(data, '$.sequence') AS INTEGER));`,
           `CREATE UNIQUE INDEX event_version ON events(workspace_id, "conversationId", CAST(json_extract(data, '$.version') AS INTEGER));`,
+          `CREATE INDEX scheduled_tasks_due ON "scheduledTasks"(workspace_id, json_extract(data, '$.enabled'), json_extract(data, '$.nextRunAt'));`,
         ].join(" "),
       );
     });

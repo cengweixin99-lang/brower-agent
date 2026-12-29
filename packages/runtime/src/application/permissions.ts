@@ -95,7 +95,8 @@ export class Permissions {
         ["fill", "select_option", "set_checked"].includes(a.request.type) &&
         !(a.request.type === "fill" && trustedSearch && permission.decision === "allow") &&
         needsForm(e.run.goal, e.run.task) &&
-        !savedFormPlan((await tx.list("actions")).filter((action) => action.runId === a.runId))
+        savedFormPlan((await tx.list("actions")).filter((action) => action.runId === a.runId))?.url !==
+          binding.url
       )
         throw new RuntimeError("form_plan_required: declare all requested fields before editing");
       const readonlyEdit =
@@ -113,7 +114,8 @@ export class Permissions {
           (a.request.type === "click" && permission.decision !== "allow"));
       if (
         e.run.task?.kind === "apply_job" &&
-        (submission || binding.label === e.run.task.application?.submitLabel) &&
+        e.run.task.application &&
+        (submission || binding.label === e.run.task.application.submitLabel) &&
         a.request.type === "click"
       )
         throw new RuntimeError("use_submit_application: phase and duplicate checks are required");
@@ -286,14 +288,28 @@ export class Permissions {
         if (c.version !== meta.expectedVersion) throw new RuntimeError("version_conflict");
         if (a.outcome !== "unknown" || !unresolved(a, await tx.list("reconciliations")))
           throw new RuntimeError("reconciliation_not_available");
-        await tx.put("reconciliations", {
+        const records = await tx.list("reconciliations");
+        const nextRecord = {
           ...this.runtime.entity(),
           actionId: id,
           conclusion,
           evidence: [evidence],
           actorId: this.runtime.workspaceId,
-          source: "human",
-        });
+          source: "human" as const,
+        };
+        await tx.put("reconciliations", nextRecord);
+        if (
+          conclusion !== "unknown" &&
+          e.lease.state === "quarantined" &&
+          (e.lease.runId === null || terminal(e.run.status)) &&
+          !(await tx.list("actions")).some(
+            (item) => item.sessionId === e.session.id && unresolved(item, [...records, nextRecord]),
+          )
+        ) {
+          e.lease.state = "idle";
+          e.lease.runId = null;
+          await tx.put("leases", e.lease);
+        }
         await this.runtime.event(tx, c, "result_verified");
         return id;
       }),
@@ -304,7 +320,17 @@ export class Permissions {
       const records = await tx.list("reconciliations");
       const actions = await tx.list("actions");
       for (const lease of await tx.list("leases")) {
-        if (!lease.runId || !["quarantined", "human"].includes(lease.state)) continue;
+        if (!["quarantined", "human"].includes(lease.state)) continue;
+        if (!lease.runId) {
+          if (
+            lease.state === "quarantined" &&
+            !actions.some((a) => a.sessionId === lease.sessionId && unresolved(a, records))
+          ) {
+            lease.state = "idle";
+            await tx.put("leases", lease);
+          }
+          continue;
+        }
         const e = await this.runtime.execution(tx, lease.runId);
         if (
           e.run.reason !== "uncertain_action" ||

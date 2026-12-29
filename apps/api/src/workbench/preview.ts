@@ -1,10 +1,15 @@
 import { mergePreview, type PreviewMessage, parsePreview } from "@pba/contracts/preview";
-import { uuid } from "@pba/contracts/workbench";
+import { type Execution, uuid } from "@pba/contracts/workbench";
 import type { Runtime } from "@pba/runtime";
 import type { FastifyInstance } from "fastify";
 
+export interface PreviewRuntimeResolver {
+  assertCurrent(runId: string, epoch: number): Promise<Execution>;
+  resolveConversation(conversationId: string, workspaceId?: string): Promise<Runtime>;
+}
+
 // Ephemeral display only: never an action, checkpoint or completion authority.
-export function previewRoutes(server: FastifyInstance, runtime: Runtime) {
+export function previewRoutes(server: FastifyInstance, runtime: Runtime, resolver?: PreviewRuntimeResolver) {
   const subscribers = new Map<string, Set<(value: unknown) => void>>();
   const closers = new Set<() => void>();
   // Bounded, process-local replay; no model text is persisted or logged.
@@ -25,7 +30,9 @@ export function previewRoutes(server: FastifyInstance, runtime: Runtime) {
     if (!token || request.headers.authorization !== `Bearer ${token}`)
       return reply.code(401).send({ error: "unauthorized" });
     const value = parsePreview(request.body);
-    const execution = await runtime.assertCurrent(value.runId, value.epoch);
+    const execution = resolver
+      ? await resolver.assertCurrent(value.runId, value.epoch)
+      : await runtime.assertCurrent(value.runId, value.epoch);
     const key = `${value.runId}/${value.epoch}/${value.messageId}`;
     const previous = cache.get(key);
     if (previous && mergePreview([previous.value], value)[0] !== value) return { ok: true };
@@ -36,7 +43,18 @@ export function previewRoutes(server: FastifyInstance, runtime: Runtime) {
   });
   server.get<{ Params: { id: string } }>("/conversations/:id/stream", async (request, reply) => {
     const id = uuid(request.params.id);
-    await runtime.view(id); // Validate ownership/existence before opening headers.
+    const headerId =
+      typeof request.headers["x-pba-workspace-id"] === "string"
+        ? request.headers["x-pba-workspace-id"].trim()
+        : "";
+    const queryObj =
+      request.query && typeof request.query === "object"
+        ? (request.query as Record<string, unknown>)
+        : undefined;
+    const queryId = typeof queryObj?.workspaceId === "string" ? queryObj.workspaceId.trim() : "";
+    const workspaceId = headerId || queryId || undefined;
+    const targetRuntime = resolver ? await resolver.resolveConversation(id, workspaceId) : runtime;
+    await targetRuntime.view(id); // Validate ownership/existence before opening headers.
     reply.hijack();
     reply.raw.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",

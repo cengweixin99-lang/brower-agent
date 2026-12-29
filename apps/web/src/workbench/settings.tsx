@@ -20,6 +20,41 @@ export interface WorkbenchSettingsSnapshot {
   editable: boolean;
 }
 
+const MAX_REQUESTS_MIN = 1;
+const MAX_REQUESTS_MAX = 200;
+const TOKEN_BUDGET_MIN = 10_000;
+const TOKEN_BUDGET_MAX = 10_000_000;
+
+function parseIntegerSetting(raw: string): number | null {
+  const cleaned = raw.trim().replace(/[,_\s]/g, "");
+  if (!/^\d+$/.test(cleaned)) return null;
+  const value = Number(cleaned);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function formatSettingsError(codeOrMessage: string): string {
+  switch (codeOrMessage) {
+    case "invalid_token_budget":
+      return `单轮 Token 预算需为 ${TOKEN_BUDGET_MIN.toLocaleString()} ～ ${TOKEN_BUDGET_MAX.toLocaleString()} 之间的整数。`;
+    case "invalid_max_requests":
+      return `单轮最大请求次数需为 ${MAX_REQUESTS_MIN} ～ ${MAX_REQUESTS_MAX} 之间的整数。`;
+    case "invalid_base_url":
+      return "模型接口 Base URL 格式无效，请填写合法的 http:// 或 https:// 地址。";
+    case "invalid_model_id":
+      return "模型 ID 不能为空且不能包含换行符。";
+    case "invalid_vision_model_id":
+      return "视觉/复杂任务升级模型 ID 格式无效。";
+    case "invalid_api_key":
+      return "API Key 格式无效，请检查是否包含换行或超出长度限制。";
+    case "keychain_unavailable":
+      return "系统钥匙串当前不可用，无法加密保存 API Key。";
+    case "settings_read_only":
+      return "当前工作台配置为只读模式，无法在此修改。";
+    default:
+      return codeOrMessage;
+  }
+}
+
 function formatDiagnosticsTimestamp(date = new Date()): string {
   return date.toISOString().replace("T", "_").replace(/[:.]/g, "-").slice(0, 19);
 }
@@ -53,6 +88,7 @@ export function SettingsDialog({
   initialTab = "model",
   onClose,
   onSaved,
+  workspaceId,
   profiles,
   profileId,
   onSelectProfile,
@@ -66,6 +102,7 @@ export function SettingsDialog({
   initialTab?: SettingsTab;
   onClose: () => void;
   onSaved?: () => void;
+  workspaceId?: string;
   profiles: Profile[];
   profileId: string;
   onSelectProfile: (id: string) => void;
@@ -82,13 +119,16 @@ export function SettingsDialog({
   const [visionModelId, setVisionModelId] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [maxRequests, setMaxRequests] = useState("24");
-  const [tokenBudget, setTokenBudget] = useState("200000");
+  const [maxRequests, setMaxRequests] = useState("60");
+  const [tokenBudget, setTokenBudget] = useState("2000000");
   const [loading, setLoading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [diagFeedback, setDiagFeedback] = useState<{ ok: boolean; message: string } | null>(null);
+  const [confirmClearProfileId, setConfirmClearProfileId] = useState<string | null>(null);
+  const [clearingProfileId, setClearingProfileId] = useState<string | null>(null);
+  const [profileFeedback, setProfileFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -101,6 +141,9 @@ export function SettingsDialog({
       setActiveTab(initialTab);
       setTestResult(null);
       setDiagFeedback(null);
+      setConfirmClearProfileId(null);
+      setClearingProfileId(null);
+      setProfileFeedback(null);
       setNotice("");
       setError("");
       setApiKey("");
@@ -148,17 +191,56 @@ export function SettingsDialog({
 
   async function save() {
     if (!settings?.editable || saving) return;
-    setSaving(true);
     setError("");
     setNotice("");
+
+    const trimmedModelId = modelId.trim();
+    const trimmedVisionModelId = visionModelId.trim();
+    const trimmedBaseUrl = baseUrl.trim();
+    if (!trimmedModelId || /[\r\n]/.test(trimmedModelId)) {
+      setError(formatSettingsError("invalid_model_id"));
+      return;
+    }
+    if (trimmedBaseUrl) {
+      try {
+        const parsed = new URL(trimmedBaseUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          setError(formatSettingsError("invalid_base_url"));
+          return;
+        }
+      } catch {
+        setError(formatSettingsError("invalid_base_url"));
+        return;
+      }
+    }
+    const parsedMaxRequests = parseIntegerSetting(maxRequests);
+    if (
+      parsedMaxRequests === null ||
+      parsedMaxRequests < MAX_REQUESTS_MIN ||
+      parsedMaxRequests > MAX_REQUESTS_MAX
+    ) {
+      setError(formatSettingsError("invalid_max_requests"));
+      return;
+    }
+    const parsedTokenBudget = parseIntegerSetting(tokenBudget);
+    if (
+      parsedTokenBudget === null ||
+      parsedTokenBudget < TOKEN_BUDGET_MIN ||
+      parsedTokenBudget > TOKEN_BUDGET_MAX
+    ) {
+      setError(formatSettingsError("invalid_token_budget"));
+      return;
+    }
+
+    setSaving(true);
     try {
       const payload: Record<string, unknown> = {
-        modelId: modelId.trim(),
-        visionModelId: visionModelId.trim(),
-        maxRequests: Number(maxRequests),
-        tokenBudget: Number(tokenBudget),
+        modelId: trimmedModelId,
+        visionModelId: trimmedVisionModelId,
+        maxRequests: parsedMaxRequests,
+        tokenBudget: parsedTokenBudget,
       };
-      if (baseUrl.trim()) payload.baseUrl = baseUrl.trim();
+      if (trimmedBaseUrl) payload.baseUrl = trimmedBaseUrl;
       if (apiKey.trim()) payload.apiKey = apiKey.trim();
       const response = await fetch("/workbench-api/settings", {
         method: "POST",
@@ -167,9 +249,13 @@ export function SettingsDialog({
         signal: AbortSignal.timeout(8000),
       });
       const data = (await response.json()) as WorkbenchSettingsSnapshot & { error?: string };
-      if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+      if (!response.ok) {
+        throw new Error(formatSettingsError(data.error ?? `HTTP ${response.status}`));
+      }
       setSettings(data);
       setVisionModelId(data.visionModelId ?? "");
+      setMaxRequests(String(data.maxRequests));
+      setTokenBudget(String(data.tokenBudget));
       setApiKey("");
       setNotice(
         data.keyStorage === "keychain"
@@ -178,7 +264,8 @@ export function SettingsDialog({
       );
       onSaved?.();
     } catch (e) {
-      setError(`保存失败：${String(e)}`);
+      const message = e instanceof Error ? e.message : String(e);
+      setError(`保存失败：${message}`);
     } finally {
       setSaving(false);
     }
@@ -190,6 +277,7 @@ export function SettingsDialog({
     setDiagFeedback(null);
     try {
       const response = await fetch("/workbench-api/diagnostics/export", {
+        ...(workspaceId ? { headers: { "x-pba-workspace-id": workspaceId } } : {}),
         signal: AbortSignal.timeout(10000),
       });
       if (!response.ok) {
@@ -225,6 +313,72 @@ export function SettingsDialog({
       });
     } finally {
       setExportingDiag(false);
+    }
+  }
+
+  async function clearProfileData(profile: Profile) {
+    if (clearingProfileId) return;
+    setClearingProfileId(profile.id);
+    setProfileFeedback(null);
+    try {
+      const response = await fetch(`/workbench-api/profiles/${encodeURIComponent(profile.id)}/clear-data`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(workspaceId ? { "x-pba-workspace-id": workspaceId } : {}),
+        },
+        body: "{}",
+        signal: AbortSignal.timeout(10000),
+      });
+      let data: { ok?: boolean; cleared?: boolean; error?: string } = {};
+      try {
+        data = (await response.json()) as { ok?: boolean; cleared?: boolean; error?: string };
+      } catch {
+        /* Ignore non-JSON error body. */
+      }
+      if (!response.ok) {
+        setConfirmClearProfileId(null);
+        if (response.status === 409 || data.error === "profile_in_use") {
+          setProfileFeedback({
+            ok: false,
+            message: "该身份正有任务执行中，请先停止任务后再清除",
+          });
+          return;
+        }
+        if (response.status === 501 || data.error === "desktop_bridge_unavailable") {
+          setProfileFeedback({
+            ok: false,
+            message: "当前未连接桌面浏览器桥接，暂无法清除站点数据。",
+          });
+          return;
+        }
+        setProfileFeedback({
+          ok: false,
+          message: `清除失败：${data.error ?? `HTTP ${response.status}`}`,
+        });
+        return;
+      }
+      if (data.ok === false) {
+        setConfirmClearProfileId(null);
+        setProfileFeedback({
+          ok: false,
+          message: `清除失败：${data.error ?? "桌面浏览器未完成清理"}`,
+        });
+        return;
+      }
+      setConfirmClearProfileId(null);
+      setProfileFeedback({
+        ok: true,
+        message: `已清除「${profile.name}」的站点 Cookie 与缓存`,
+      });
+    } catch (e) {
+      setConfirmClearProfileId(null);
+      setProfileFeedback({
+        ok: false,
+        message: `清除失败：${String(e)}`,
+      });
+    } finally {
+      setClearingProfileId(null);
     }
   }
 
@@ -291,7 +445,10 @@ export function SettingsDialog({
                 type="button"
                 className="wb-settings-nav-item"
                 aria-current={activeTab === item.id ? "page" : undefined}
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => {
+                  setActiveTab(item.id);
+                  setConfirmClearProfileId(null);
+                }}
               >
                 <span className="wb-settings-nav-badge" data-tone={item.tone} aria-hidden="true">
                   {item.id === "model" ? (
@@ -536,25 +693,73 @@ export function SettingsDialog({
                   <ul className="wb-profile-list">
                     {profiles.map((p) => {
                       const active = p.id === profileId;
+                      const confirming = confirmClearProfileId === p.id;
+                      const clearing = clearingProfileId === p.id;
                       return (
-                        <li key={p.id}>
+                        <li
+                          key={p.id}
+                          className="wb-profile-item"
+                          data-selected={active ? "true" : undefined}
+                          data-confirming={confirming ? "true" : undefined}
+                        >
                           <button
                             type="button"
                             className="wb-profile-row"
-                            data-selected={active ? "true" : undefined}
-                            disabled={busy || !connected}
+                            disabled={busy || !connected || clearing}
                             onClick={() => onSelectProfile(p.id)}
                           >
                             <span className="wb-profile-row-left">
                               <Icon name="lock" />
-                              <span>{p.name}</span>
+                              <span className="wb-profile-name">{p.name}</span>
                             </span>
                             {active && <span className="wb-profile-badge">新对话默认</span>}
                           </button>
+                          <div className="wb-profile-row-actions">
+                            {confirming ? (
+                              <div className="wb-profile-clear-confirm">
+                                <button
+                                  type="button"
+                                  className="wb-profile-clear-confirm-btn"
+                                  disabled={busy || !connected || clearing}
+                                  onClick={() => void clearProfileData(p)}
+                                >
+                                  {clearing ? "清除中…" : "确认清除？"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="wb-profile-clear-cancel-btn"
+                                  disabled={clearing}
+                                  onClick={() => setConfirmClearProfileId(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className="wb-profile-clear-btn"
+                                disabled={busy || !connected || clearingProfileId !== null}
+                                onClick={() => {
+                                  setConfirmClearProfileId(p.id);
+                                }}
+                              >
+                                清除站点数据
+                              </button>
+                            )}
+                          </div>
                         </li>
                       );
                     })}
                   </ul>
+                  {profileFeedback && (
+                    <p
+                      className="wb-settings-feedback"
+                      data-ok={profileFeedback.ok ? "true" : "false"}
+                      role={profileFeedback.ok ? "status" : "alert"}
+                    >
+                      {profileFeedback.message}
+                    </p>
+                  )}
                 </div>
               </>
             )}
@@ -567,22 +772,27 @@ export function SettingsDialog({
                   <div className="wb-settings-card">
                     <div className="wb-settings-grid">
                       <label className="wb-settings-field">
-                        <span>单轮最大请求次数</span>
+                        <span>
+                          单轮最大请求次数（{MAX_REQUESTS_MIN} ～ {MAX_REQUESTS_MAX}）
+                        </span>
                         <input
                           type="number"
-                          min={1}
-                          max={200}
+                          min={MAX_REQUESTS_MIN}
+                          max={MAX_REQUESTS_MAX}
                           value={maxRequests}
                           disabled={!settings?.editable}
                           onChange={(e) => setMaxRequests(e.target.value)}
                         />
                       </label>
                       <label className="wb-settings-field">
-                        <span>单轮 Token 预算</span>
+                        <span>
+                          单轮 Token 预算（{TOKEN_BUDGET_MIN.toLocaleString()} ～{" "}
+                          {TOKEN_BUDGET_MAX.toLocaleString()}）
+                        </span>
                         <input
                           type="number"
-                          min={10000}
-                          max={5000000}
+                          min={TOKEN_BUDGET_MIN}
+                          max={TOKEN_BUDGET_MAX}
                           step={10000}
                           value={tokenBudget}
                           disabled={!settings?.editable}

@@ -63,7 +63,31 @@ export function interactionFacts(node: Element) {
       return scope?.getAttribute("aria-label") ?? scope?.querySelector("legend,h1,h2,h3")?.textContent ?? "";
     })
     .join(" ");
-  const label = surface === node ? labelOf(node) : `${labelOf(surface)} ${labelOf(node)}`;
+  const formItemLabel = (el: Element) => {
+    const formItem = el.closest(
+      '[class*="form-item" i],[class*="formItem" i],[class*="form-field" i],[class*="field-item" i]',
+    );
+    if (!formItem || formItem.matches("form,body,html")) return "";
+    const labelEl = Array.from(
+      formItem.querySelectorAll('label,[class*="label" i],[class*="title" i],dt'),
+    ).find(
+      (candidate) =>
+        candidate.checkVisibility() &&
+        !candidate.contains(el) &&
+        !el.contains(candidate) &&
+        !candidate.matches('[class*="error" i],[class*="tip" i],[class*="placeholder" i]'),
+    );
+    if (!(labelEl instanceof HTMLElement)) return "";
+    // biome-ignore lint/performance/useDomNodeTextContent: Exclude hidden validation text.
+    const value = labelEl.innerText.replace(/\*/g, "").replace(/\s+/g, " ").trim();
+    return value.length <= 120 ? value : "";
+  };
+  const directLabel = surface === node ? labelOf(node) : `${labelOf(surface)} ${labelOf(node)}`;
+  const label =
+    directLabel ||
+    (node.getAttribute("role") === "combobox" || node.closest('[role="combobox"]') !== null
+      ? formItemLabel(node)
+      : "");
   const destination =
     node instanceof HTMLAnchorElement && node.hasAttribute("href") ? new URL(node.href, location.href) : null;
   const linkEffect = destination
@@ -203,6 +227,14 @@ export function interactionFacts(node: Element) {
     !node.querySelector("input,textarea,select,button,a") &&
     !secret &&
     !highImpact;
+  const isCustomCombobox = node.getAttribute("role") === "combobox";
+  const isDropdownOption =
+    node.getAttribute("role") === "option" ||
+    (!node.matches("a[href],input,textarea,select") &&
+      node.closest(
+        '[role="listbox"],.ant-select-dropdown,.arco-select-popup,.el-select-dropdown,.ud__select-dropdown,[class*="select-dropdown" i],[class*="select-popup" i],[class*="select-popover" i]',
+      ) !== null);
+  const consentLabel = /consent|agree|privacy|subscribe|同意|授权|隐私|订阅/i.test(label);
   return {
     dismissPromotion,
     loginEntry,
@@ -215,11 +247,20 @@ export function interactionFacts(node: Element) {
     ordinaryControl:
       (node instanceof HTMLSelectElement ||
         (node instanceof HTMLInputElement && ["radio", "checkbox"].includes(node.type)) ||
-        (editable && node.getAttribute("role") === "combobox")) &&
+        isCustomCombobox) &&
       !secret &&
       !highImpact &&
-      !/consent|agree|privacy|subscribe|同意|授权|隐私|订阅/i.test(label) &&
-      !node.matches(":disabled"),
+      !submit &&
+      !consentLabel &&
+      !node.matches(":disabled,[aria-disabled='true']"),
+    ordinaryDropdown:
+      (isCustomCombobox || isDropdownOption) &&
+      !secret &&
+      !highImpact &&
+      !submit &&
+      destination === null &&
+      !consentLabel &&
+      !node.matches(":disabled,[aria-disabled='true']"),
     ordinaryFill: editable && !!label && !secret && !highImpact && !node.matches(":disabled,:read-only"),
     highImpact,
     submit,

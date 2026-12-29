@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "exports": "./src/application/runtime.ts",
+  "exports": "./src/index.ts",
   "dependencies": {
     "@pba/contracts": "workspace:*"
   }

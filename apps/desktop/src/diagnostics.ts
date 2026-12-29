@@ -10,6 +10,10 @@ const routes = new Set([
   "/workbench-attach",
   "/workbench-page",
   "/workbench-snapshot",
+  "/workbench-tabs",
+  "/workbench-tab-open",
+  "/workbench-tab-switch",
+  "/workbench-tab-close",
 ]);
 function id(value: unknown): string | undefined {
   return typeof value === "string" &&
@@ -17,16 +21,27 @@ function id(value: unknown): string | undefined {
     ? value
     : undefined;
 }
+export type DesktopEventName =
+  | "page.crashed"
+  | "page.destroyed"
+  | "page.destroy_throttled"
+  | "page.load_failed"
+  | "gateway.heartbeat_lost"
+  | "user.takeover_requested";
+
 export function desktopEvent(
-  event: "page.crashed" | "page.load_failed" | "gateway.heartbeat_lost" | "user.takeover_requested",
+  event: DesktopEventName,
   sessionId?: string | null,
+  attributes?: Record<string, string | number | boolean>,
+  statusOverride?: "info" | "error",
 ): void {
   appendTrace("desktop", {
     traceId: randomUUID(),
     spanId: randomUUID(),
     ...(id(sessionId) ? { sessionId } : {}),
     event,
-    status: event === "user.takeover_requested" ? "info" : "error",
+    status: statusOverride ?? (event === "user.takeover_requested" ? "info" : "error"),
+    ...(attributes && Object.keys(attributes).length > 0 ? { attributes } : {}),
   });
 }
 // Start after authentication. No URL, body, profile, token or error message is retained.

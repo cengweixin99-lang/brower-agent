@@ -46,7 +46,7 @@ test("local Pi-worker-gateway flow asks, waits, then fills the same page once wi
     );
     assert.ok(message?.role === "user" && typeof message.content === "string");
     const workspace = JSON.parse(message.content.slice("Current workspace:\n".length)) as {
-      page: PageState;
+      page: Omit<PageState, "elements"> & { elements?: PageState["elements"]; tree?: string };
       progress: { instructions: string[] };
     };
     if (!workspace.page.url.startsWith(origin))
@@ -60,13 +60,17 @@ test("local Pi-worker-gateway flow asks, waits, then fills the same page once wi
         tool: "browser_action",
         args: { action: { type: "form_plan", fields: [{ field: "备注", value: "下周联系" }] } },
       };
-    const field = workspace.page.elements.find((el) => el.name === "备注");
-    assert.ok(field);
-    if (field.value !== "下周联系") {
-      assert.notEqual(field.target.observationId, questionObservation);
+    const treeLine = workspace.page.tree
+      ?.split("\n")
+      .find((line) => line.includes(`${JSON.stringify("备注")} [`));
+    const refMatch = treeLine ? /\bref=(e\d+)\b/.exec(treeLine) : null;
+    const fieldRef = refMatch?.[1];
+    assert.ok(fieldRef, "expected compact ref for 备注 field in page.tree");
+    if (!treeLine?.includes(`val=${JSON.stringify("下周联系")}`)) {
+      assert.notEqual(workspace.page.id, questionObservation);
       return {
         tool: "browser_action",
-        args: { action: { type: "fill", target: { ...field.target }, text: "下周联系" } },
+        args: { action: { type: "fill", ref: fieldRef, text: "下周联系" } },
       };
     }
     const verified = context.messages.findLast(

@@ -4,14 +4,19 @@ import type { ContextState } from "./context.ts";
 import type { FormExecution } from "./form-execution.ts";
 import type { FormControl, FormExpectation, FormPlan } from "./forms.ts";
 import { parseFormFields } from "./forms.ts";
+import type { ScheduledTask } from "./schedule.ts";
+import { validateScheduledTask } from "./schedule.ts";
 import { parseTaskContract, type TaskContract } from "./task.ts";
+import type { ConversationAttachment } from "./workspace.ts";
 
 export * from "./billing.ts";
 export * from "./context.ts";
 export * from "./form-execution.ts";
 export * from "./forms.ts";
 export * from "./reading.ts";
+export * from "./schedule.ts";
 export * from "./task.ts";
+export * from "./workspace.ts";
 // Product contracts, independent of Pi, Temporal, Electron and persistence.
 export type RunStatus =
   | "queued"
@@ -54,10 +59,18 @@ export interface Conversation extends Entity {
   version: number;
   nextMessage: number;
   archived: boolean;
+  activeStatus?: RunStatus;
+  activeReason?: WaitReason | null;
+}
+export interface PendingInputQuestion {
+  prompt: string;
+  options?: string[];
+  multiSelect?: boolean;
 }
 export interface Run extends Entity {
   formState?: FormExecution;
   task?: TaskContract;
+  pendingInput?: PendingInputQuestion | null;
   modelRecovery?: {
     callId: string;
     consecutive: number;
@@ -98,8 +111,30 @@ export interface Target {
   frameId: string;
   elementId: string;
 }
+export const AGENT_MAX_TABS_PER_SESSION = 5;
+export function normalizeTabUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    parsed.hash = "";
+    if (parsed.pathname !== "/" && parsed.pathname.endsWith("/")) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    }
+    return parsed.href;
+  } catch {
+    return raw.trim();
+  }
+}
+export interface PageTab {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
 export type BrowserAction =
   | { type: "navigate"; url: string }
+  | { type: "open_tab"; url: string }
+  | { type: "switch_tab"; tabId: string }
+  | { type: "close_tab"; tabId: string }
   | { type: "read_page"; offset: number; hash?: string; url?: string }
   | { type: "form_plan"; fields: FormExpectation[] }
   | { type: "verify_form" }
@@ -158,25 +193,40 @@ export interface ChatTurn {
   candidateAt: number;
   evidence: string[];
 }
+export interface ElementA11y {
+  checked?: boolean | "mixed";
+  expanded?: boolean;
+  selected?: boolean;
+  disabled?: boolean;
+  pressed?: boolean | "mixed";
+  invalid?: boolean;
+  level?: number;
+  sectionPath?: string[];
+  ariaRef?: string;
+}
+export interface PageElement {
+  name: string;
+  role: string;
+  href?: string;
+  value: string | null;
+  target: Target;
+  control?: FormControl;
+  a11y?: ElementA11y;
+}
 export interface PageState {
   id: string;
   url: string;
   title: string;
   text: string;
-  elements: {
-    name: string;
-    role: string;
-    href?: string;
-    value: string | null;
-    target: Target;
-    control?: FormControl;
-  }[];
+  elements: PageElement[];
+  semanticTree?: string;
   formPlan?: FormPlan;
   formState?: FormExecution;
   task?: TaskContract;
   truncated?: boolean;
   chat?: ChatSnapshot | null;
   progress?: Progress;
+  tabs?: PageTab[];
 }
 export interface Action extends Entity {
   parentId?: string;
@@ -262,9 +312,11 @@ export interface Records {
   commands: StoredCommand;
   outbox: Outbox;
   events: Event;
+  scheduledTasks: ScheduledTask;
 }
 export interface ConversationView {
   contextState?: ContextState | null;
+  attachments?: ConversationAttachment[];
   blockingConversation?: {
     id: string;
     title: string;
@@ -363,6 +415,14 @@ export function parseAction(value: unknown): BrowserAction {
       throw new RuntimeError("invalid_url", 400);
     return { type: "navigate", url: url.href };
   }
+  if (input.type === "open_tab") {
+    const url = new URL(text(input.url, 4096));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
+      throw new RuntimeError("invalid_url", 400);
+    return { type: "open_tab", url: url.href };
+  }
+  if (input.type === "switch_tab") return { type: "switch_tab", tabId: text(input.tabId, 128).trim() };
+  if (input.type === "close_tab") return { type: "close_tab", tabId: text(input.tabId, 128).trim() };
   if (input.type === "read_page") {
     const offset = input.offset ?? 0;
     if (!Number.isSafeInteger(offset) || Number(offset) < 0)
@@ -421,6 +481,7 @@ export function validateRecord<K extends keyof Records>(table: K, value: Records
   uuid(row.id);
   uuid(row.workspaceId);
   if (table === "budgets" || table === "modelCalls") validateBilling(table, value);
+  if (table === "scheduledTasks") validateScheduledTask(value);
   const ids: Partial<Record<keyof Records, string[]>> = {
     sessions: ["profileId"],
     conversations: ["sessionId"],
@@ -585,6 +646,17 @@ export function validateRecord<K extends keyof Records>(table: K, value: Records
     throw new RuntimeError("invalid_archived", 400);
   if (table === "runs" && typeof row.restoreCheckpoint !== "boolean")
     throw new RuntimeError("invalid_restore_checkpoint", 400);
+  if (table === "runs" && row.pendingInput !== undefined && row.pendingInput !== null) {
+    const pending = record(row.pendingInput);
+    text(pending.prompt, 2000);
+    if (pending.options !== undefined) {
+      if (!Array.isArray(pending.options) || pending.options.length > 8)
+        throw new RuntimeError("invalid_pending_input_options", 400);
+      for (const option of pending.options) text(option, 200);
+    }
+    if (pending.multiSelect !== undefined && typeof pending.multiSelect !== "boolean")
+      throw new RuntimeError("invalid_pending_input_multiselect", 400);
+  }
   if (table === "runs" && row.modelRecovery !== undefined) {
     const recovery = record(row.modelRecovery);
     uuid(recovery.callId);
@@ -608,4 +680,28 @@ export function parseQuestions(value: unknown): string[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 6)
     throw new RuntimeError("invalid_chat_plan", 400);
   return value.map((q) => text(q, 2000));
+}
+
+export function parseInputOptions(value: unknown): { options?: string[]; multiSelect?: boolean } {
+  const input = record(value);
+  let options: string[] | undefined;
+  if (input.options !== undefined) {
+    if (!Array.isArray(input.options)) throw new RuntimeError("invalid_input_options", 400);
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of input.options) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim().slice(0, 200);
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+      if (cleaned.length >= 8) break;
+    }
+    if (cleaned.length >= 2) options = cleaned;
+  }
+  const multiSelect = input.multiSelect === true ? true : undefined;
+  return {
+    ...(options ? { options } : {}),
+    ...(multiSelect ? { multiSelect } : {}),
+  };
 }

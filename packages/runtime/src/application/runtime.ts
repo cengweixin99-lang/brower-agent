@@ -36,6 +36,7 @@ import { Permissions } from "./permissions.ts";
 import { Progress } from "./progress.ts";
 import { required } from "./records.ts";
 import { Recovery } from "./recovery.ts";
+import { ScheduledTasks } from "./scheduled-tasks.ts";
 import { isToolResult, matchesReceipt } from "./tool-receipts.ts";
 
 function verifiedField(messages: unknown[]): string | null {
@@ -86,6 +87,12 @@ export function autoConversationTitle(raw: string): string {
   return cleaned.length > 24 ? `${cleaned.slice(0, 24)}…` : cleaned;
 }
 
+function parseMaxConcurrentRuns(raw: string | undefined): number {
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) return 3;
+  return Math.min(10, n);
+}
+
 export class Runtime {
   readonly forms = new Forms(this);
   readonly memory = new ContextMemory(this);
@@ -93,13 +100,19 @@ export class Runtime {
   readonly permissions = new Permissions(this);
   readonly recovery = new Recovery(this);
   readonly progress = new Progress(this);
+  readonly schedules = new ScheduledTasks(this);
   readonly store: RuntimeStore;
   readonly workspaceId: string;
   readonly newId: () => string;
-  constructor(store: RuntimeStore, workspaceId: string, newId: () => string) {
+  readonly maxConcurrentRuns: number;
+  constructor(store: RuntimeStore, workspaceId: string, newId: () => string, maxConcurrentRuns?: number) {
     this.store = store;
     this.workspaceId = workspaceId;
     this.newId = newId;
+    this.maxConcurrentRuns =
+      maxConcurrentRuns !== undefined && Number.isSafeInteger(maxConcurrentRuns) && maxConcurrentRuns >= 1
+        ? Math.min(10, maxConcurrentRuns)
+        : parseMaxConcurrentRuns(process.env.PBA_MAX_CONCURRENT_RUNS);
   }
   entity(id = this.newId()): Entity {
     return { id, workspaceId: this.workspaceId };
@@ -145,8 +158,16 @@ export class Runtime {
   profiles() {
     return this.tx((tx) => tx.list("profiles"));
   }
-  conversations() {
-    return this.tx((tx) => tx.list("conversations"));
+  conversations(): Promise<Conversation[]> {
+    return this.tx(async (tx) => {
+      const conversations = await tx.list("conversations");
+      const runs = await tx.list("runs");
+      return conversations.map((c) => {
+        const convRuns = runs.filter((r) => r.conversationId === c.id);
+        const latest = convRuns.findLast((r) => !terminal(r.status)) ?? convRuns.at(-1);
+        return latest ? { ...c, activeStatus: latest.status, activeReason: latest.reason } : c;
+      });
+    });
   }
   renameConversation(id: string, meta: CommandMeta, title: string): Promise<string> {
     return this.tx((tx) =>
@@ -168,6 +189,12 @@ export class Runtime {
         if (archived) {
           const active = (await tx.list("runs")).some((r) => r.conversationId === id && !terminal(r.status));
           if (active) throw new RuntimeError("active_run_cannot_archive");
+          const lease = await tx.get("leases", conversation.sessionId);
+          if (lease && lease.state !== "idle") {
+            lease.state = "idle";
+            lease.runId = null;
+            await tx.put("leases", lease);
+          }
         }
         conversation.archived = archived;
         await this.event(tx, conversation, archived ? "conversation_archived" : "conversation_restored");
@@ -175,39 +202,81 @@ export class Runtime {
       }),
     );
   }
+  async createConversationInTx(tx: Transaction, profileId: string, title: string): Promise<Conversation> {
+    await required(tx, "profiles", profileId);
+    const session = {
+      ...this.entity(),
+      profileId,
+      url: "about:blank",
+      title: "新标签页",
+      state: "open" as const,
+      instanceId: null,
+      recovery: "none" as const,
+      notice: null,
+    };
+    await tx.put("sessions", session);
+    await tx.put("leases", {
+      ...this.entity(session.id),
+      sessionId: session.id,
+      profileId,
+      runId: null,
+      state: "idle",
+      epoch: 0,
+    });
+    const conversation: Conversation = {
+      ...this.entity(),
+      sessionId: session.id,
+      title,
+      version: 0,
+      nextMessage: 1,
+      archived: false,
+    };
+    await this.event(tx, conversation, "conversation_created");
+    return conversation;
+  }
+  async enqueueFreshRunInTx(
+    tx: Transaction,
+    conversation: Conversation,
+    text: string,
+    contract?: TaskContract,
+  ): Promise<string> {
+    const run: Run = {
+      ...this.entity(),
+      conversationId: conversation.id,
+      sessionId: conversation.sessionId,
+      goal: text,
+      task: contract ? parseTaskContract(contract) : legacyTaskContract(text),
+      status: "queued",
+      reason: null,
+      epoch: 0,
+      summary: "",
+      error: null,
+      steps: 0,
+      control: null,
+      restoreCheckpoint: false,
+    };
+    if (conversation.nextMessage === 1 && /^对话\s+\d+$/.test(conversation.title)) {
+      const title = autoConversationTitle(text);
+      if (title) conversation.title = title;
+    }
+    await tx.put("runs", run);
+    await tx.put("messages", {
+      ...this.entity(),
+      conversationId: conversation.id,
+      runId: run.id,
+      sequence: conversation.nextMessage++,
+      role: "user",
+      text,
+    });
+    await tx.put("outbox", { ...this.entity(run.id), runId: run.id, delivered: false });
+    await this.event(tx, conversation, "message_received");
+    return run.id;
+  }
   createConversation(meta: CommandMeta, profileId: string, title: string): Promise<string> {
     return this.tx((tx) =>
       this.command(tx, meta, JSON.stringify(["conversation", profileId, title]), async () => {
         if (meta.expectedVersion !== 0) throw new RuntimeError("version_conflict");
-        await required(tx, "profiles", profileId);
-        const session = {
-          ...this.entity(),
-          profileId,
-          url: "about:blank",
-          title: "新标签页",
-          state: "open" as const,
-          instanceId: null,
-          recovery: "none" as const,
-          notice: null,
-        };
-        await tx.put("sessions", session);
-        await tx.put("leases", {
-          ...this.entity(session.id),
-          sessionId: session.id,
-          profileId,
-          runId: null,
-          state: "idle",
-          epoch: 0,
-        });
-        const conversation: Conversation = {
-          ...this.entity(),
-          sessionId: session.id,
-          title,
-          version: 0,
-          nextMessage: 1,
-          archived: false,
-        };
-        await this.event(tx, conversation, "conversation_created");
+        const conversation = await this.createConversationInTx(tx, profileId, title);
         return conversation.id;
       }),
     );
@@ -258,6 +327,7 @@ export class Runtime {
           if (run.reason === "approval" || (answering && run.status === "suspended")) {
             transition(run, "queued");
             run.reason = null;
+            run.pendingInput = null;
           }
           // A clarification supplements the original task. Ordered user messages
           // carry the answer; do not replace the task with a field value.
@@ -306,16 +376,20 @@ export class Runtime {
       }
       const lease = await required(tx, "leases", browser.id);
       const actions = (await tx.list("actions")).filter((a) => a.sessionId === browser.id);
-      const blockingLease = runs.some((r) => r.status === "queued")
-        ? (await tx.list("leases")).find(
+      const conversations = await tx.list("conversations");
+      const archivedSessions = new Set(conversations.filter((c) => c.archived).map((c) => c.sessionId));
+      const activeOtherLeases = runs.some((r) => r.status === "queued")
+        ? (await tx.list("leases")).filter(
             (l) =>
               l.sessionId !== browser.id &&
-              (["agent", "revoking", "human"].includes(l.state) ||
-                (l.profileId === browser.profileId && l.state !== "idle")),
+              !archivedSessions.has(l.sessionId) &&
+              ["agent", "revoking"].includes(l.state),
           )
-        : undefined;
+        : [];
+      const blockingLease =
+        activeOtherLeases.length >= this.maxConcurrentRuns ? activeOtherLeases[0] : undefined;
       const blockingConv = blockingLease
-        ? (await tx.list("conversations")).find((c) => c.sessionId === blockingLease.sessionId)
+        ? conversations.find((c) => c.sessionId === blockingLease.sessionId)
         : undefined;
       return {
         contextState: runs.at(-1) ? await tx.get("contexts", runs.at(-1)?.id ?? "") : null,
@@ -437,19 +511,22 @@ export class Runtime {
         .sort((a, b) => a.sequence - b.sequence);
       const runs = await tx.list("runs");
       const first = messages.find((m) => runs.some((r) => r.id === m.runId && !terminal(r.status)));
-      if (
-        first?.runId !== id ||
-        (await tx.list("leases")).some(
-          (l) =>
-            ["agent", "revoking", "human"].includes(l.state) ||
-            (l.profileId === session.profileId && l.state !== "idle"),
-        )
-      )
-        return null;
+      if (first?.runId !== id || lease.state !== "idle") return null;
+      const archivedSessions = new Set(
+        (await tx.list("conversations")).filter((c) => c.archived).map((c) => c.sessionId),
+      );
+      const activeOtherCount = (await tx.list("leases")).filter(
+        (l) =>
+          l.sessionId !== session.id &&
+          !archivedSessions.has(l.sessionId) &&
+          ["agent", "revoking"].includes(l.state),
+      ).length;
+      if (activeOtherCount >= this.maxConcurrentRuns) return null;
       const resolutions = await tx.list("reconciliations");
       if ((await tx.list("actions")).some((a) => a.sessionId === session.id && unresolved(a, resolutions)))
         return null;
       transition(run, "running");
+      run.pendingInput = null;
       lease.epoch++;
       run.epoch = lease.epoch;
       lease.runId = run.id;
@@ -521,8 +598,7 @@ export class Runtime {
       }
       const actions = (await tx.list("actions")).filter((a) => a.runId === id);
       const plan = savedFormPlan(actions);
-      if (request.type === "form_plan" && plan) {
-        if (plan.url !== e.session.url) throw new RuntimeError("form_plan_page_changed");
+      if (request.type === "form_plan" && plan && plan.url === e.session.url) {
         const sequence = (await tx.list("messages"))
           .filter((m) => m.runId === id && m.role === "user")
           .at(-1)?.sequence;
@@ -617,7 +693,59 @@ export class Runtime {
   stop(id: string, meta: CommandMeta): Promise<string> {
     return this.control(id, meta, "stop");
   }
-  requestInput(id: string, epoch: number, prompt: string): Promise<void> {
+  private async pairClosingCheckpointTool(
+    tx: Transaction,
+    runId: string,
+    allowedTools: readonly string[],
+    receipt: { text: string; pauseReason: string; isError: boolean },
+  ): Promise<boolean> {
+    const checkpoint = await tx.get("checkpoints", runId);
+    const last = checkpoint?.messages.at(-1);
+    if (
+      !checkpoint ||
+      !last ||
+      typeof last !== "object" ||
+      !("role" in last) ||
+      last.role !== "assistant" ||
+      !("content" in last) ||
+      !Array.isArray(last.content)
+    ) {
+      return false;
+    }
+    const calls = last.content.filter(
+      (part: unknown) => part && typeof part === "object" && "type" in part && part.type === "toolCall",
+    );
+    const call: unknown = calls[0];
+    if (
+      calls.length !== 1 ||
+      !call ||
+      typeof call !== "object" ||
+      !("name" in call) ||
+      typeof call.name !== "string" ||
+      !allowedTools.includes(call.name) ||
+      !("id" in call) ||
+      typeof call.id !== "string"
+    ) {
+      return false;
+    }
+    checkpoint.messages.push({
+      role: "toolResult",
+      toolCallId: call.id,
+      toolName: call.name,
+      content: [{ type: "text", text: receipt.text }],
+      details: { pauseReason: receipt.pauseReason },
+      isError: receipt.isError,
+      timestamp: Date.now(),
+    });
+    await tx.put("checkpoints", checkpoint);
+    return true;
+  }
+  requestInput(
+    id: string,
+    epoch: number,
+    prompt: string,
+    inputOptions?: { options?: string[]; multiSelect?: boolean },
+  ): Promise<void> {
     return this.tx(async (tx) => {
       const question = validText(prompt, 2000);
       const e = await this.execution(tx, id);
@@ -626,6 +754,20 @@ export class Runtime {
       // reason. Never grant native human control for a clarification question.
       revoke(e, "pause");
       e.run.reason = "input";
+      e.run.restoreCheckpoint = false;
+      const options = inputOptions?.options?.filter((item) => item.trim().length > 0).slice(0, 8);
+      e.run.pendingInput = {
+        prompt: question,
+        ...(options && options.length >= 2 ? { options } : {}),
+        ...(inputOptions?.multiSelect ? { multiSelect: true } : {}),
+      };
+      // Pair the committed request_input tool call so a later reconnect/restore
+      // never replays the old prompt instead of resuming from fresh evidence.
+      await this.pairClosingCheckpointTool(tx, id, ["request_input"], {
+        text: "Clarification requested from user. Wait for the user's answer and observe fresh page state before acting.",
+        pauseReason: "input",
+        isError: false,
+      });
       await tx.put("runs", e.run);
       await tx.put("leases", e.lease);
       const c = await required(tx, "conversations", e.run.conversationId);
@@ -645,6 +787,14 @@ export class Runtime {
       const e = await this.execution(tx, id);
       assertExecution(e.run, e.lease, epoch);
       revoke(e, "handoff");
+      e.run.restoreCheckpoint = false;
+      // Pair the committed request_handoff tool call so a later disconnect/resume
+      // observes the live page instead of replaying request_handoff forever.
+      await this.pairClosingCheckpointTool(tx, id, ["request_handoff"], {
+        text: "Handoff completed and user returned control. Observe the current page fresh before acting.",
+        pauseReason: "handoff",
+        isError: false,
+      });
       await tx.put("runs", e.run);
       await tx.put("leases", e.lease);
       const c = await required(tx, "conversations", e.run.conversationId);
@@ -683,48 +833,11 @@ export class Runtime {
       // Pair a closing tool with its pause receipt before revocation. Otherwise
       // resuming a budget closeout replays request_handoff/request_input forever.
       if (reason === "budget" || reason === "no_progress") {
-        const checkpoint = await tx.get("checkpoints", id);
-        const last = checkpoint?.messages.at(-1);
-        if (
-          checkpoint &&
-          last &&
-          typeof last === "object" &&
-          "role" in last &&
-          last.role === "assistant" &&
-          "content" in last &&
-          Array.isArray(last.content)
-        ) {
-          const calls = last.content.filter(
-            (part: unknown) => part && typeof part === "object" && "type" in part && part.type === "toolCall",
-          );
-          const call: unknown = calls[0];
-          if (
-            calls.length === 1 &&
-            call &&
-            typeof call === "object" &&
-            "name" in call &&
-            typeof call.name === "string" &&
-            ["request_handoff", "request_input", "finish_task"].includes(call.name) &&
-            "id" in call &&
-            typeof call.id === "string"
-          ) {
-            checkpoint.messages.push({
-              role: "toolResult",
-              toolCallId: call.id,
-              toolName: call.name,
-              content: [
-                {
-                  type: "text",
-                  text: `Execution paused (${reason}); requested work remains incomplete. Continue from fresh evidence after explicit resume.`,
-                },
-              ],
-              details: { pauseReason: reason },
-              isError: true,
-              timestamp: Date.now(),
-            });
-            await tx.put("checkpoints", checkpoint);
-          }
-        }
+        await this.pairClosingCheckpointTool(tx, id, ["request_handoff", "request_input", "finish_task"], {
+          text: `Execution paused (${reason}); requested work remains incomplete. Continue from fresh evidence after explicit resume.`,
+          pauseReason: reason,
+          isError: true,
+        });
       }
       await tx.put("runs", e.run);
       await tx.put("leases", e.lease);
@@ -755,6 +868,7 @@ export class Runtime {
         if (terminal(e.run.status) && control === "stop") return id;
         // An unchanged task resumes its transcript and observed facts. A later
         // user message explicitly clears this flag in message(), preserving steer semantics.
+        const priorReason = e.run.reason;
         if (control === "pause") e.run.restoreCheckpoint = true;
         if (control !== "resume") await this.permissions.invalidate(tx, id);
         else {
@@ -772,6 +886,15 @@ export class Runtime {
         } else {
           revoke(e, control);
           await tx.put("leases", e.lease);
+        }
+        if (control === "resume") {
+          // Heal pre-existing checkpoints that ended with an unpaired handoff/input
+          // toolCall before pairing was enforced on requestHandoff/requestInput.
+          await this.pairClosingCheckpointTool(tx, id, ["request_handoff", "request_input"], {
+            text: "Previous suspension ended and user resumed execution. Observe the current page fresh before acting.",
+            pauseReason: priorReason ?? "resume",
+            isError: false,
+          });
         }
         await tx.put("runs", e.run);
         await this.event(tx, c, `${control}_requested`);

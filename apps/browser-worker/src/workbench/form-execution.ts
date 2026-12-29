@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { WorkspacePage } from "@pba/browser/workbench";
 import {
   type Action,
+  type AuthorizedAttachment,
   type BrowserAction,
   type Execution,
   type FormExecution,
@@ -12,7 +13,7 @@ import {
   RuntimeError,
   type ToolReceipt,
 } from "@pba/contracts/workbench";
-import type { Runtime } from "@pba/runtime";
+import type { Runtime, WorkspaceFiles } from "@pba/runtime";
 
 export async function refreshForm(
   runtime: Runtime,
@@ -88,10 +89,8 @@ export async function refreshForm(
       ? "filling"
       : attachments.some((a) => !a.accepted)
         ? "attachments_pending"
-        : e.run.task?.kind === "apply_job"
-          ? e.run.task.application
-            ? "ready_to_submit"
-            : "application_setup_required"
+        : e.run.task?.kind === "apply_job" && e.run.task.application
+          ? "ready_to_submit"
           : "filled",
   };
   await runtime.forms.save(e.run.id, e.run.epoch, state);
@@ -226,11 +225,34 @@ export async function fillSection(
   return runtime.permissions.receipt(parent.id);
 }
 
-export async function loadUpload(workspace: WorkspacePage, e: Execution, action: Action) {
+export async function loadUpload(
+  workspace: WorkspacePage,
+  e: Execution,
+  action: Action,
+  workspaceFiles?: WorkspaceFiles,
+) {
   if (action.request.type !== "upload_file") return;
   const fileId = action.request.fileId;
-  const file = e.run.task?.attachments?.find((f) => f.id === fileId);
-  if (!file || e.run.task?.kind !== "apply_job") throw new RuntimeError("attachment_not_authorized");
+  let file: AuthorizedAttachment | undefined = e.run.task?.attachments?.find((f) => f.id === fileId);
+  let fromConversationAttachment = false;
+  if (file) {
+    if (e.run.task?.kind !== "apply_job") throw new RuntimeError("attachment_not_authorized");
+  } else if (workspaceFiles) {
+    const resolved = await workspaceFiles.resolveAttachmentPath(e.run.conversationId, fileId);
+    if (resolved) {
+      fromConversationAttachment = true;
+      file = {
+        id: resolved.attachment.id,
+        field: "",
+        path: resolved.absolutePath,
+        name: resolved.name,
+        sha256: resolved.attachment.sha256,
+        mimeType: resolved.mimeType,
+        acceptedSelector: "",
+      };
+    }
+  }
+  if (!file) throw new RuntimeError("attachment_not_authorized");
   // Open the authorized immutable path once; never accept paths from model tools.
   const handle = await open(file.path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => {
     throw new RuntimeError("authorized_attachment_unavailable");
@@ -256,7 +278,15 @@ export async function loadUpload(workspace: WorkspacePage, e: Execution, action:
           ? buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]))
           : file.mimeType === "application/msword"
             ? buffer.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]))
-            : !buffer.includes(0);
+            : fromConversationAttachment && file.mimeType === "image/png"
+              ? buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+              : fromConversationAttachment && file.mimeType === "image/jpeg"
+                ? buffer.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))
+                : fromConversationAttachment && file.mimeType === "image/webp"
+                  ? buffer.length >= 12 &&
+                    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+                    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+                  : !buffer.includes(0);
     if (!valid) throw new RuntimeError("attachment_type_mismatch");
     workspace.upload = { file, buffer };
   } catch (error) {

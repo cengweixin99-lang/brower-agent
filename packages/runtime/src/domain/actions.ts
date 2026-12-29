@@ -27,6 +27,12 @@ export function sameRequest(a: BrowserAction, b: BrowserAction): boolean {
   if (a.type !== b.type) return false;
   if (a.type === "navigate") return b.type === "navigate" && a.url === b.url;
   if (b.type === "navigate") return false;
+  if (a.type === "open_tab") return b.type === "open_tab" && a.url === b.url;
+  if (b.type === "open_tab") return false;
+  if (a.type === "switch_tab") return b.type === "switch_tab" && a.tabId === b.tabId;
+  if (b.type === "switch_tab") return false;
+  if (a.type === "close_tab") return b.type === "close_tab" && a.tabId === b.tabId;
+  if (b.type === "close_tab") return false;
   if (a.type === "read_page")
     return b.type === "read_page" && a.offset === b.offset && a.hash === b.hash && a.url === b.url;
   if (a.type === "wait") return b.type === "wait";

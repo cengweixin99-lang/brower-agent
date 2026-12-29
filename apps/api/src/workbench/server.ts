@@ -1,4 +1,5 @@
 import {
+  MAX_ATTACHMENT_BYTES,
   nonnegative,
   parseMeta,
   parseTaskContract,
@@ -8,9 +9,18 @@ import {
   uuid,
 } from "@pba/contracts/workbench";
 import { traceHttp } from "@pba/diagnostics/http";
-import type { Runtime } from "@pba/runtime";
+import {
+  Runtime,
+  type TaskScheduler,
+  terminal,
+  type WorkspaceFiles,
+  type WorkspaceRegistry,
+} from "@pba/runtime";
 import Fastify from "fastify";
-import { previewRoutes } from "./preview.ts";
+import { type PreviewRuntimeResolver, previewRoutes } from "./preview.ts";
+import { registerSchedulerRoutes } from "./scheduler-routes.ts";
+import { registerStaticUi } from "./static.ts";
+import { registerWorkspaceRoutes } from "./workspace-routes.ts";
 
 export interface WorkbenchSettingsSnapshot {
   mode: string;
@@ -67,26 +77,175 @@ function sanitizeUrl(raw: string | undefined | null): string {
   }
 }
 
+function decodeBase64Attachment(raw: unknown): Buffer {
+  if (typeof raw !== "string") throw new RuntimeError("invalid_attachment_base64", 400);
+  const cleaned = raw
+    .trim()
+    .replace(/^data:[^;]+;base64,/i, "")
+    .replace(/\s+/g, "");
+  if (cleaned.length === 0) return Buffer.alloc(0);
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+    throw new RuntimeError("invalid_attachment_base64", 400);
+  }
+  const estimatedBytes = Math.floor((cleaned.length * 3) / 4);
+  if (estimatedBytes > MAX_ATTACHMENT_BYTES + 4) {
+    throw new RuntimeError("attachment_too_large", 413);
+  }
+  const buffer = Buffer.from(cleaned, "base64");
+  if (buffer.length > MAX_ATTACHMENT_BYTES) {
+    throw new RuntimeError("attachment_too_large", 413);
+  }
+  return buffer;
+}
+
+function requestedWorkspaceId(request: {
+  headers: Record<string, unknown>;
+  query: unknown;
+}): string | undefined {
+  const rawHeader = request.headers["x-pba-workspace-id"];
+  const headerId = typeof rawHeader === "string" ? rawHeader.trim() : "";
+  if (headerId) return headerId;
+  if (request.query && typeof request.query === "object") {
+    const queryId = (request.query as Record<string, unknown>).workspaceId;
+    if (typeof queryId === "string" && queryId.trim()) return queryId.trim();
+  }
+  return undefined;
+}
+
+export interface WorkbenchServerOptions {
+  clearProfileData?: (profileId: string) => Promise<{ ok: boolean; cleared: boolean }>;
+  staticDir?: string;
+  registry?: WorkspaceRegistry;
+  scheduler?: TaskScheduler;
+  now?: () => number;
+}
+
 export function workbenchServer(
   runtime: Runtime,
   model = { mode: "mock", name: "模拟模型" },
   settings?: WorkbenchSettingsAdapter,
   handoffStatus?: (sessionId: string, withImage: boolean) => Promise<HandoffStatusSnapshot>,
+  options?: WorkbenchServerOptions,
 ) {
-  const server = Fastify({ logger: false, bodyLimit: 16384 });
+  const server = Fastify({
+    logger: false,
+    bodyLimit: 20 * 1024 * 1024,
+    rewriteUrl(req) {
+      const url = req.url ?? "/";
+      if (url === "/workbench-api") return "/";
+      if (url.startsWith("/workbench-api/")) return url.slice("/workbench-api".length);
+      if (url.startsWith("/workbench-api?")) return `/${url.slice("/workbench-api".length)}`;
+      return url;
+    },
+  });
   traceHttp(server, "api");
+  const registry = options?.registry;
+  const runtimeCache = new Map<string, Runtime>([[runtime.workspaceId, runtime]]);
+  const runWorkspaceCache = new Map<string, string>();
+
+  async function runtimeFor(workspaceId?: string): Promise<Runtime> {
+    const targetId = workspaceId?.trim() || runtime.workspaceId;
+    if (targetId === runtime.workspaceId) return runtime;
+    if (!registry) throw new RuntimeError("workspace_not_found", 404);
+    await registry.require(targetId);
+    let cached = runtimeCache.get(targetId);
+    if (!cached) {
+      cached = new Runtime(runtime.store, targetId, runtime.newId, runtime.maxConcurrentRuns);
+      runtimeCache.set(targetId, cached);
+    }
+    return cached;
+  }
+
+  function resolveRequestRuntime(request: {
+    headers: Record<string, unknown>;
+    query: unknown;
+  }): Promise<Runtime> {
+    return runtimeFor(requestedWorkspaceId(request));
+  }
+
+  async function filesFor(workspaceId: string): Promise<WorkspaceFiles | null> {
+    if (!registry) return null;
+    return registry.files(workspaceId);
+  }
+
+  const previewResolver: PreviewRuntimeResolver = {
+    async assertCurrent(runId, epoch) {
+      const cachedWorkspace = runWorkspaceCache.get(runId);
+      if (cachedWorkspace) {
+        try {
+          const target = await runtimeFor(cachedWorkspace);
+          return await target.assertCurrent(runId, epoch);
+        } catch (error) {
+          if (!(error instanceof RuntimeError && error.statusCode === 404)) throw error;
+          runWorkspaceCache.delete(runId);
+        }
+      }
+      try {
+        const execution = await runtime.assertCurrent(runId, epoch);
+        runWorkspaceCache.set(runId, runtime.workspaceId);
+        return execution;
+      } catch (error) {
+        if (!(error instanceof RuntimeError && error.statusCode === 404) || !registry) throw error;
+      }
+      for (const workspace of await registry.list()) {
+        if (workspace.id === runtime.workspaceId) continue;
+        try {
+          const target = await runtimeFor(workspace.id);
+          const execution = await target.assertCurrent(runId, epoch);
+          runWorkspaceCache.set(runId, workspace.id);
+          return execution;
+        } catch (error) {
+          if (!(error instanceof RuntimeError && error.statusCode === 404)) throw error;
+        }
+      }
+      throw new RuntimeError("not_found", 404);
+    },
+    async resolveConversation(conversationId, workspaceId) {
+      if (workspaceId) return runtimeFor(workspaceId);
+      try {
+        await runtime.view(conversationId);
+        return runtime;
+      } catch (error) {
+        if (!(error instanceof RuntimeError && error.statusCode === 404) || !registry) return runtime;
+      }
+      for (const workspace of await registry.list()) {
+        if (workspace.id === runtime.workspaceId) continue;
+        try {
+          const target = await runtimeFor(workspace.id);
+          await target.view(conversationId);
+          return target;
+        } catch (error) {
+          if (!(error instanceof RuntimeError && error.statusCode === 404)) throw error;
+        }
+      }
+      return runtime;
+    },
+  };
+
   // Local-only UI. Block cross-origin writes; no CORS grants for arbitrary websites.
   server.addHook("onRequest", async (request, reply) => {
     const origin = request.headers.origin;
-    if (origin && origin !== `http://127.0.0.1:${process.env.PBA_WORKBENCH_WEB_PORT ?? 5175}`)
-      return reply.code(403).send({ error: "origin_rejected" });
+    if (!origin) return;
+    const allowedOrigins = new Set([
+      `http://127.0.0.1:${process.env.PBA_WORKBENCH_WEB_PORT ?? 5175}`,
+      `http://127.0.0.1:${process.env.PBA_WORKBENCH_API_PORT ?? 34100}`,
+    ]);
+    if (!allowedOrigins.has(origin)) return reply.code(403).send({ error: "origin_rejected" });
   });
   server.setErrorHandler((error, _request, reply) => {
-    reply
-      .code(error instanceof RuntimeError ? error.statusCode : 500)
-      .send({ error: error instanceof RuntimeError ? error.message : "internal_error" });
+    if (error instanceof RuntimeError) {
+      return reply.code(error.statusCode).send({ error: error.message });
+    }
+    const statusCode =
+      error && typeof error === "object" && "statusCode" in error && typeof error.statusCode === "number"
+        ? error.statusCode
+        : 500;
+    if (statusCode === 413) {
+      return reply.code(413).send({ error: "attachment_too_large" });
+    }
+    return reply.code(500).send({ error: "internal_error" });
   });
-  previewRoutes(server, runtime);
+  previewRoutes(server, runtime, previewResolver);
   const currentSettings = (): WorkbenchSettingsSnapshot =>
     settings
       ? settings.read()
@@ -97,23 +256,77 @@ export function workbenchServer(
           baseUrl: "",
           keyConfigured: false,
           keyStorage: "env",
-          maxRequests: 24,
-          tokenBudget: 200000,
+          maxRequests: 60,
+          tokenBudget: 2_000_000,
           browserMode: "desktop",
           allowModelCalls: model.mode === "pi",
           editable: false,
         };
   server.get("/healthz", async () => ({ ok: true, ...model, architecture: "workbench" }));
   server.get("/settings", async () => currentSettings());
-  server.get("/diagnostics/export", async (_request, reply) => {
+  server.get("/workspaces", async () => ({
+    workspaces: registry ? await registry.list() : [],
+    defaultWorkspaceId: registry ? registry.defaultWorkspaceId : runtime.workspaceId,
+  }));
+  server.post("/workspaces", async (request, reply) => {
+    if (!registry) throw new RuntimeError("workspace_registry_unavailable", 501);
+    const body = record(request.body);
+    const name = text(body.name, 120).trim();
+    const rawRoot = body.rootPath;
+    const rootPath =
+      rawRoot === undefined || rawRoot === null || rawRoot === "" ? undefined : text(rawRoot, 2048).trim();
+    const created = await registry.create({ name, ...(rootPath ? { rootPath } : {}) });
+    const wsRuntime = await runtimeFor(created.id);
+    if ((await wsRuntime.profiles()).length === 0) {
+      await wsRuntime.createProfile({ commandId: wsRuntime.newId(), expectedVersion: 0 }, "默认身份");
+    }
+    return reply.code(201).send(created);
+  });
+  server.delete<{ Params: { id: string } }>("/workspaces/:id", async (request) => {
+    if (!registry) throw new RuntimeError("workspace_registry_unavailable", 501);
+    const id = text(request.params.id, 128).trim();
+    const target = await registry.require(id);
+    if (target.id === registry.defaultWorkspaceId || target.isDefault) {
+      throw new RuntimeError("cannot_remove_default_workspace", 409);
+    }
+    const wsRuntime = await runtimeFor(target.id);
+    const conversations = await wsRuntime.conversations();
+    if (conversations.some((c) => c.activeStatus !== undefined && !terminal(c.activeStatus))) {
+      throw new RuntimeError("workspace_has_active_runs", 409);
+    }
+    await wsRuntime.schedules.removeAll();
+    await registry.remove(target.id);
+    runtimeCache.delete(target.id);
+    return { ok: true };
+  });
+  registerWorkspaceRoutes(server, {
+    runtime,
+    ...(registry ? { registry } : {}),
+    runtimeFor,
+    resolveRequestRuntime,
+  });
+  const scheduler = options?.scheduler;
+  const schedulerClock = options?.now ?? (scheduler ? () => scheduler.currentTimeMs() : undefined);
+  registerSchedulerRoutes(server, {
+    runtime,
+    ...(registry ? { registry } : {}),
+    runtimeFor,
+    resolveRequestRuntime,
+    registerRunWorkspace: (runId, wsId) => {
+      runWorkspaceCache.set(runId, wsId);
+    },
+    ...(schedulerClock ? { now: schedulerClock } : {}),
+  });
+  server.get("/diagnostics/export", async (request, reply) => {
     reply.header("cache-control", "no-store");
+    const activeRuntime = await resolveRequestRuntime(request);
     const snap = currentSettings();
-    const list = await runtime.conversations();
+    const list = await activeRuntime.conversations();
     const recent = list.slice(-20);
     const conversations = [];
     for (const item of recent) {
       try {
-        const view = await runtime.view(item.id);
+        const view = await activeRuntime.view(item.id);
         conversations.push({
           id: view.conversation.id,
           version: view.conversation.version,
@@ -243,31 +456,92 @@ export function workbenchServer(
     }
     if (body.tokenBudget !== undefined) {
       const n = Number(body.tokenBudget);
-      if (!Number.isSafeInteger(n) || n < 10000 || n > 5_000_000)
+      if (!Number.isSafeInteger(n) || n < 10000 || n > 10_000_000)
         throw new RuntimeError("invalid_token_budget", 400);
       update.tokenBudget = n;
     }
     return settings.save(update);
   });
-  server.get("/profiles", async () => runtime.profiles());
+  server.get("/profiles", async (request) => (await resolveRequestRuntime(request)).profiles());
   server.post("/profiles", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const body = record(request.body);
-    return { id: await runtime.createProfile(parseMeta(body), text(body.name, 100)) };
+    return { id: await activeRuntime.createProfile(parseMeta(body), text(body.name, 100)) };
   });
-  server.get("/conversations", async () => runtime.conversations());
-  server.post("/conversations", async (request) => {
+  server.post<{ Params: { id: string } }>("/profiles/:id/clear-data", async (request, reply) => {
+    const activeRuntime = await resolveRequestRuntime(request);
+    const id = uuid(request.params.id);
+    const profiles = await activeRuntime.profiles();
+    if (!profiles.some((profile) => profile.id === id)) throw new RuntimeError("profile_not_found", 404);
+    if (!options?.clearProfileData) {
+      return reply.code(501).send({ ok: false, cleared: false, error: "desktop_bridge_unavailable" });
+    }
+    try {
+      return await options.clearProfileData(id);
+    } catch (error) {
+      if (error instanceof RuntimeError) {
+        return reply.code(error.statusCode).send({ ok: false, cleared: false, error: error.message });
+      }
+      throw error;
+    }
+  });
+  server.get<{ Params: { id: string } }>("/conversations/:id", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
+    const id = uuid(request.params.id);
+    const view = await activeRuntime.view(id);
+    const wsFiles = await filesFor(activeRuntime.workspaceId);
+    if (wsFiles) {
+      return { ...view, attachments: await wsFiles.listAttachments(id) };
+    }
+    return view;
+  });
+  server.get<{ Params: { id: string } }>("/conversations/:id/attachments", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
+    const id = uuid(request.params.id);
+    await activeRuntime.view(id);
+    const wsFiles = await filesFor(activeRuntime.workspaceId);
+    return { attachments: wsFiles ? await wsFiles.listAttachments(id) : [] };
+  });
+  server.post<{ Params: { id: string } }>("/conversations/:id/attachments", async (request, reply) => {
+    const activeRuntime = await resolveRequestRuntime(request);
+    const id = uuid(request.params.id);
+    await activeRuntime.view(id);
+    const wsFiles = await filesFor(activeRuntime.workspaceId);
+    if (!wsFiles) throw new RuntimeError("workspace_registry_unavailable", 501);
     const body = record(request.body);
-    return {
-      id: await runtime.createConversation(parseMeta(body), uuid(body.profileId), text(body.title, 200)),
-    };
+    const name = text(body.name, 260);
+    const mimeType =
+      typeof body.mimeType === "string" && body.mimeType.trim()
+        ? body.mimeType.trim().slice(0, 120)
+        : undefined;
+    const buffer = decodeBase64Attachment(body.dataBase64);
+    const saved = await wsFiles.saveAttachment(id, {
+      name,
+      ...(mimeType ? { mimeType } : {}),
+      buffer,
+    });
+    return reply.code(201).send(saved);
   });
-  server.get<{ Params: { id: string } }>("/conversations/:id", async (request) =>
-    runtime.view(uuid(request.params.id)),
+  server.delete<{ Params: { id: string; attachmentId: string } }>(
+    "/conversations/:id/attachments/:attachmentId",
+    async (request) => {
+      const activeRuntime = await resolveRequestRuntime(request);
+      const id = uuid(request.params.id);
+      const attachmentId = uuid(request.params.attachmentId);
+      await activeRuntime.view(id);
+      const wsFiles = await filesFor(activeRuntime.workspaceId);
+      if (!wsFiles) throw new RuntimeError("workspace_registry_unavailable", 501);
+      const deleted = await wsFiles.deleteAttachment(id, attachmentId);
+      if (!deleted) throw new RuntimeError("attachment_not_found", 404);
+      return { ok: true };
+    },
   );
   server.get<{ Params: { id: string }; Querystring: { image?: string } }>(
     "/conversations/:id/handoff-status",
     async (request) => {
-      const view = await runtime.view(uuid(request.params.id));
+      const id = uuid(request.params.id);
+      const activeRuntime = await previewResolver.resolveConversation(id, requestedWorkspaceId(request));
+      const view = await activeRuntime.view(id);
       const withImage = request.query?.image !== "0";
       if (handoffStatus) return handoffStatus(view.browser.id, withImage);
       return {
@@ -285,15 +559,21 @@ export function workbenchServer(
     },
   );
   server.post<{ Params: { id: string } }>("/conversations/:id/rename", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const body = record(request.body);
     return {
-      id: await runtime.renameConversation(uuid(request.params.id), parseMeta(body), text(body.title, 200)),
+      id: await activeRuntime.renameConversation(
+        uuid(request.params.id),
+        parseMeta(body),
+        text(body.title, 200),
+      ),
     };
   });
   server.post<{ Params: { id: string } }>("/conversations/:id/archive", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const body = record(request.body);
     return {
-      id: await runtime.archiveConversation(
+      id: await activeRuntime.archiveConversation(
         uuid(request.params.id),
         parseMeta(body),
         body.archived !== false,
@@ -301,27 +581,30 @@ export function workbenchServer(
     };
   });
   server.post<{ Params: { id: string } }>("/conversations/:id/messages", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const body = record(request.body);
-    return {
-      id: await runtime.message(
-        uuid(request.params.id),
-        parseMeta(body),
-        text(body.text),
-        body.task === undefined ? undefined : { ...parseTaskContract(body.task), source: "explicit" },
-      ),
-    };
+    const runId = await activeRuntime.message(
+      uuid(request.params.id),
+      parseMeta(body),
+      text(body.text),
+      body.task === undefined ? undefined : { ...parseTaskContract(body.task), source: "explicit" },
+    );
+    runWorkspaceCache.set(runId, activeRuntime.workspaceId);
+    return { id: runId };
   });
   server.post<{ Params: { id: string } }>("/runs/:id/commands", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const body = record(request.body);
     const type = body.type;
     if (type !== "stop" && type !== "pause" && type !== "resume" && type !== "handoff")
       throw new RuntimeError("command_not_available", 400);
-    return { id: await runtime.control(uuid(request.params.id), parseMeta(body), type) };
+    return { id: await activeRuntime.control(uuid(request.params.id), parseMeta(body), type) };
   });
   server.post<{ Params: { id: string } }>("/runs/:id/budget", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const body = record(request.body);
     return {
-      id: await runtime.billing.extend(
+      id: await activeRuntime.billing.extend(
         uuid(request.params.id),
         parseMeta(body),
         nonnegative(body.additionalMicros),
@@ -330,10 +613,11 @@ export function workbenchServer(
     };
   });
   server.post<{ Params: { id: string } }>("/approvals/:id/decision", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const b = record(request.body);
     if (b.decision !== "approved" && b.decision !== "denied") throw new RuntimeError("invalid_decision", 400);
     return {
-      id: await runtime.permissions.decide(
+      id: await activeRuntime.permissions.decide(
         uuid(request.params.id),
         parseMeta(b),
         text(b.digest, 128),
@@ -342,11 +626,12 @@ export function workbenchServer(
     };
   });
   server.post<{ Params: { id: string } }>("/actions/:id/resolve", async (request) => {
+    const activeRuntime = await resolveRequestRuntime(request);
     const b = record(request.body);
     if (b.conclusion !== "occurred" && b.conclusion !== "not_occurred" && b.conclusion !== "unknown")
       throw new RuntimeError("invalid_conclusion", 400);
     return {
-      id: await runtime.permissions.resolve(
+      id: await activeRuntime.permissions.resolve(
         uuid(request.params.id),
         parseMeta(b),
         b.conclusion,
@@ -354,5 +639,6 @@ export function workbenchServer(
       ),
     };
   });
+  if (options?.staticDir) registerStaticUi(server, options.staticDir);
   return server;
 }

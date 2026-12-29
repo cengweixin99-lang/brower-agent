@@ -1,6 +1,88 @@
 import type { CommandMeta, ConversationView, Run } from "@pba/contracts/workbench";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "../ui.tsx";
+import { buildRunActivity } from "./activity-model.ts";
+import { type LoginMode, upsertVerifiedLogin, type VerifiedLoginRecord } from "./streaming-model.ts";
+
+export type WorkbenchUuid = ReturnType<typeof crypto.randomUUID>;
+
+export interface WorkbenchCommandMeta extends CommandMeta {
+  commandId: WorkbenchUuid;
+}
+
+export type WorkbenchCommandFn = (
+  path: string,
+  conversationId: string,
+  body: WorkbenchCommandMeta & Record<string, unknown>,
+) => Promise<unknown>;
+
+const verifiedLoginsByConversation = new Map<string, VerifiedLoginRecord[]>();
+const verifiedLoginListeners = new Set<() => void>();
+
+export function recordVerifiedLogin(conversationId: string, record: VerifiedLoginRecord): void {
+  const current = verifiedLoginsByConversation.get(conversationId) ?? [];
+  const next = upsertVerifiedLogin(current, record);
+  verifiedLoginsByConversation.set(conversationId, next);
+  for (const listener of verifiedLoginListeners) listener();
+}
+
+export function useVerifiedLogins(conversationId: string): VerifiedLoginRecord[] {
+  const [records, setRecords] = useState<VerifiedLoginRecord[]>(
+    () => verifiedLoginsByConversation.get(conversationId) ?? [],
+  );
+  useEffect(() => {
+    const sync = () => setRecords(verifiedLoginsByConversation.get(conversationId) ?? []);
+    sync();
+    verifiedLoginListeners.add(sync);
+    return () => {
+      verifiedLoginListeners.delete(sync);
+    };
+  }, [conversationId]);
+  return records;
+}
+
+function formatVerifiedTime(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+  try {
+    return new Date(timestamp).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+export function VerifiedLoginCard({ record }: { record: VerifiedLoginRecord }) {
+  const modeLabel = record.mode === "password" ? "账号密码登录" : "二维码登录";
+  const timeLabel = formatVerifiedTime(record.verifiedAt);
+  return (
+    <div
+      className="wb-verified-login-card"
+      data-login-state="verified"
+      data-login-mode={record.mode}
+      data-run-id={record.runId}
+      role="status"
+    >
+      <div className="wb-verified-login-main">
+        <span className="wb-verified-login-icon" aria-hidden="true">
+          <Icon name="check" />
+        </span>
+        <span className="wb-verified-login-title">✅ 已完成登录验证 · {record.host}</span>
+      </div>
+      <div className="wb-verified-login-meta">
+        <span className="wb-verified-login-badge">{modeLabel}</span>
+        {record.title && record.title !== record.host && (
+          <span className="wb-verified-login-page" title={record.title}>
+            {record.title}
+          </span>
+        )}
+        {timeLabel && <span className="wb-verified-login-time">{timeLabel}</span>}
+      </div>
+    </div>
+  );
+}
 
 type HandoffGateKind = "login_qr" | "login_form" | "human_verify" | "app_redirect" | "none";
 
@@ -37,81 +119,134 @@ function hostFromUrl(rawUrl: string): string {
 
 async function fetchHandoffStatus(
   conversationId: string,
+  workspaceId: string,
   withImage = true,
   signal?: AbortSignal,
 ): Promise<HandoffStatusSnapshot | null> {
+  const params = new URLSearchParams();
+  if (workspaceId) params.set("workspaceId", workspaceId);
+  if (!withImage) params.set("image", "0");
+  const query = params.toString();
   const response = await fetch(
-    `/workbench-api/conversations/${encodeURIComponent(conversationId)}/handoff-status${withImage ? "" : "?image=0"}`,
-    { signal: signal ?? AbortSignal.timeout(8000) },
+    `/workbench-api/conversations/${encodeURIComponent(conversationId)}/handoff-status${query ? `?${query}` : ""}`,
+    {
+      signal: signal ?? AbortSignal.timeout(8000),
+      ...(workspaceId ? { headers: { "x-pba-workspace-id": workspaceId } } : {}),
+    },
   );
   if (!response.ok) return null;
   return (await response.json()) as HandoffStatusSnapshot;
 }
 
-function HandoffLoginCard({
-  view,
-  run,
-  busy,
-  onResume,
-}: {
+export interface HandoffLoginCardProps {
   view: ConversationView;
   run: Run;
   busy: boolean;
   onResume: () => Promise<void>;
-}) {
+  inline?: boolean;
+  onVerified?: (record: VerifiedLoginRecord) => void;
+}
+
+export function HandoffLoginCard({
+  view,
+  run,
+  busy,
+  onResume,
+  inline = false,
+  onVerified,
+}: HandoffLoginCardProps) {
   const [status, setStatus] = useState<HandoffStatusSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [checking, setChecking] = useState(false);
+  const [loginMode, setLoginMode] = useState<LoginMode>("qr");
   const [showFullViewport, setShowFullViewport] = useState(false);
   const [receipt, setReceipt] = useState<{ ok: boolean; text: string } | null>(null);
   const [verifyFailed, setVerifyFailed] = useState(false);
   const sawLoginWallRef = useRef(false);
   const initialLoginUrlRef = useRef("");
   const autoResumedRef = useRef(false);
+  const statusRef = useRef<HandoffStatusSnapshot | null>(null);
+  statusRef.current = status;
+  const loginModeRef = useRef<LoginMode>(loginMode);
+  loginModeRef.current = loginMode;
+  const actionsCountRef = useRef(0);
+  actionsCountRef.current = buildRunActivity(view.actions, run.id).length;
+  const leaseEpochRef = useRef(view.lease.epoch);
+  leaseEpochRef.current = view.lease.epoch;
+  const browserUrlRef = useRef(view.browser.url);
+  browserUrlRef.current = view.browser.url;
+  const browserTitleRef = useRef(view.browser.title);
+  browserTitleRef.current = view.browser.title;
   const canResume = view.allowedCommands.includes("resume");
   const canResumeRef = useRef(canResume);
   canResumeRef.current = canResume;
   const onResumeRef = useRef(onResume);
   onResumeRef.current = onResume;
+  const onVerifiedRef = useRef(onVerified);
+  onVerifiedRef.current = onVerified;
 
-  const applySnapshot = useCallback((next: HandoffStatusSnapshot) => {
-    setStatus(next);
-    const nextGate = resolveGateKind(next);
-    if (next.requiresLogin || nextGate !== "none") {
-      if (!sawLoginWallRef.current) {
-        sawLoginWallRef.current = true;
-        initialLoginUrlRef.current = next.url;
+  const commitVerifiedLogin = useCallback(
+    (next: HandoffStatusSnapshot | null) => {
+      const verifiedUrl = next?.url || statusRef.current?.url || browserUrlRef.current;
+      const verifiedHost = hostFromUrl(verifiedUrl);
+      const record: VerifiedLoginRecord = {
+        id: `${run.id}:${leaseEpochRef.current}:${verifiedHost}`,
+        runId: run.id,
+        host: verifiedHost,
+        title: next?.title || statusRef.current?.title || browserTitleRef.current || verifiedHost,
+        mode: loginModeRef.current,
+        verifiedAt: Date.now(),
+        afterStepCount: actionsCountRef.current,
+      };
+      recordVerifiedLogin(view.conversation.id, record);
+      onVerifiedRef.current?.(record);
+    },
+    [run.id, view.conversation.id],
+  );
+
+  const applySnapshot = useCallback(
+    (next: HandoffStatusSnapshot) => {
+      setStatus(next);
+      const nextGate = resolveGateKind(next);
+      if (next.requiresLogin || nextGate !== "none") {
+        if (!sawLoginWallRef.current) {
+          sawLoginWallRef.current = true;
+          initialLoginUrlRef.current = next.url;
+        }
+        if (next.loginError) {
+          setReceipt({
+            ok: false,
+            text: `检测到登录异常：${next.loginError}。请重新扫码或在右侧页面修正后继续。`,
+          });
+        }
+        return;
       }
-      if (next.loginError) {
+      if (
+        sawLoginWallRef.current &&
+        !next.loginError &&
+        next.url &&
+        next.url !== initialLoginUrlRef.current &&
+        canResumeRef.current &&
+        !autoResumedRef.current
+      ) {
+        autoResumedRef.current = true;
+        setVerifyFailed(false);
         setReceipt({
-          ok: false,
-          text: `检测到登录异常：${next.loginError}。请重新扫码或在右侧页面修正后继续。`,
+          ok: true,
+          text: `已检测到页面验证通过（${hostFromUrl(next.url)}），正在自动继续观察网页…`,
         });
+        commitVerifiedLogin(next);
+        void onResumeRef.current();
       }
-      return;
-    }
-    if (
-      sawLoginWallRef.current &&
-      !next.loginError &&
-      next.url &&
-      next.url !== initialLoginUrlRef.current &&
-      canResumeRef.current &&
-      !autoResumedRef.current
-    ) {
-      autoResumedRef.current = true;
-      setVerifyFailed(false);
-      setReceipt({
-        ok: true,
-        text: `已检测到页面验证通过（${hostFromUrl(next.url)}），正在自动继续观察网页…`,
-      });
-      void onResumeRef.current();
-    }
-  }, []);
+    },
+    [commitVerifiedLogin],
+  );
 
   useEffect(() => {
     sawLoginWallRef.current = false;
     initialLoginUrlRef.current = "";
     autoResumedRef.current = false;
+    setLoginMode("qr");
     setShowFullViewport(false);
     setReceipt(null);
     setVerifyFailed(false);
@@ -147,7 +282,12 @@ function HandoffLoginCard({
       activeController = controller;
       const timeout = window.setTimeout(() => controller.abort(), 7500);
       try {
-        const next = await fetchHandoffStatus(view.conversation.id, true, controller.signal);
+        const next = await fetchHandoffStatus(
+          view.conversation.id,
+          view.conversation.workspaceId,
+          true,
+          controller.signal,
+        );
         if (cancelled) return;
         if (next) {
           errorStreak = 0;
@@ -192,12 +332,12 @@ function HandoffLoginCard({
       activeController?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [applySnapshot, view.conversation.id]);
+  }, [applySnapshot, view.conversation.id, view.conversation.workspaceId]);
 
   async function refreshPreview() {
     setChecking(true);
     try {
-      const next = await fetchHandoffStatus(view.conversation.id, true);
+      const next = await fetchHandoffStatus(view.conversation.id, view.conversation.workspaceId, true);
       if (next) applySnapshot(next);
     } catch {
       setReceipt({ ok: false, text: "暂时无法读取当前页面画面，请稍后重试或检查右侧浏览器。" });
@@ -211,7 +351,7 @@ function HandoffLoginCard({
     setChecking(true);
     setReceipt(null);
     try {
-      const next = await fetchHandoffStatus(view.conversation.id, true);
+      const next = await fetchHandoffStatus(view.conversation.id, view.conversation.workspaceId, true);
       if (next) {
         setStatus(next);
         const nextGate = resolveGateKind(next);
@@ -246,6 +386,7 @@ function HandoffLoginCard({
         ok: true,
         text: "回执核验通过，正在继续观察网页并获取实时数据…",
       });
+      commitVerifiedLogin(next);
       await onResume();
     } catch {
       setVerifyFailed(true);
@@ -265,8 +406,10 @@ function HandoffLoginCard({
   const isAppRedirect = gateKind === "app_redirect";
   const isAmberGate = isHumanVerify || isAppRedirect;
   const isLoginGate = gateKind === "login_qr" || gateKind === "login_form";
+  const showLoginModeSwitch = !isAmberGate;
+  const isPasswordMode = showLoginModeSwitch && loginMode === "password";
   const hasQrPreview = Boolean(status?.qrScreenshot);
-  const showingQr = hasQrPreview && !showFullViewport;
+  const showingQr = !isPasswordMode && hasQrPreview && !showFullViewport;
   const activePreview = showingQr ? status?.qrScreenshot : status?.screenshot;
   const badgeState = receipt?.ok
     ? "verified"
@@ -289,21 +432,23 @@ function HandoffLoginCard({
           ? "人机安全验证"
           : isAppRedirect
             ? "需关闭 App 弹窗"
-            : gateKind === "login_qr"
-              ? "等待扫码 / 登录"
-              : gateKind === "login_form"
-                ? "等待账号登录"
-                : "等待人工处理";
+            : isPasswordMode
+              ? "等待账号密码登录"
+              : gateKind === "login_qr"
+                ? "等待扫码 / 登录"
+                : gateKind === "login_form"
+                  ? "等待账号登录"
+                  : "等待人工处理";
   const cardIcon =
     badgeState === "verified" ? "check" : isHumanVerify ? "shield" : isAppRedirect ? "browser" : "lock";
   const cardTitle =
     badgeState === "verified"
-      ? "页面验证已通过"
+      ? `已完成登录验证 · ${host}`
       : isHumanVerify
         ? "需要人机安全验证"
         : isAppRedirect
           ? "页面提示跳转 App"
-          : isLoginGate
+          : isLoginGate || showLoginModeSwitch
             ? "需要平台登录验证"
             : "等待人工操作并核验";
   const cardDesc =
@@ -313,11 +458,11 @@ function HandoffLoginCard({
         ? "当前页面触发了滑块、点选或 CAPTCHA 安全验证。请在右侧原生浏览器中手动完成验证（Agent 不会绕过或代为通过任何人机校验），完成后点击下方按钮核验并继续。"
         : isAppRedirect
           ? "页面弹出了引导跳转 App 的遮罩或下载提示。请在右侧原生浏览器中关闭弹窗、取消打开 App，或切换为网页版浏览后点击下方按钮继续。"
-          : gateKind === "login_qr"
-            ? "可直接扫描下方实时二维码，或在右侧原生浏览器中完成账号密码 / 短信验证；扫码跳转后将自动检测回执并继续。"
-            : gateKind === "login_form"
-              ? "请在右侧原生浏览器中完成账号登录或安全验证，提交后点击下方按钮核验登录回执；若未通过将继续停留在登录状态。"
-              : "已暂停等待你处理当前页面。完成后点击核验并继续，Agent 会重新观察最新页面状态。";
+          : isPasswordMode
+            ? "已切换为账号密码登录模式。请直接在右侧原生浏览器中输入账号、密码或短信验证码并提交，系统将自动检测登录状态并继续。"
+            : gateKind === "login_qr" || hasQrPreview
+              ? "可直接扫描下方实时二维码，或勾选下方切换为账号密码登录；扫码跳转后将自动检测回执并继续。"
+              : "当前默认二维码登录模式。若页面未提供二维码，可勾选切换为账号密码登录并在右侧原生浏览器中完成登录。";
   const primaryActionLabel = checking
     ? "正在核验回执…"
     : isHumanVerify
@@ -329,13 +474,26 @@ function HandoffLoginCard({
     ? `滑块与验证码仅由你在右侧原生浏览器内手动完成，Agent 不会尝试绕过反爬验证；通过状态将保存至身份「${view.profile.name}」。`
     : isAppRedirect
       ? `请在右侧原生浏览器中关闭 App 跳转遮罩或切至网页视图，页面状态将保留在身份「${view.profile.name}」中。`
-      : `密码与验证码仅在右侧原生浏览器内输入，不会发送给模型；登录状态将保存至身份「${view.profile.name}」。`;
+      : `密码与验证码仅在右侧原生浏览器内输入，不会在聊天框收集或发送给模型；登录状态将保存至身份「${view.profile.name}」。`;
+
+  const passwordLiveStatusText =
+    badgeState === "verified"
+      ? `已核验通过（${host}）`
+      : status?.loginError
+        ? `检测到页面提示：${status.loginError}`
+        : status?.hasPasswordInput
+          ? "已检测到右侧页面的账号密码表单，等待你在右侧完成输入并登录"
+          : status?.requiresLogin
+            ? "当前仍在登录验证页，请在右侧原生浏览器完成登录"
+            : "正在实时监测右侧浏览器登录状态…";
 
   return (
     <article
-      className="wb-handoff-card"
+      className={inline ? "wb-handoff-card wb-handoff-card-inline" : "wb-handoff-card"}
       data-handoff-login={run.id}
       data-handoff-state={badgeState}
+      data-login-state={badgeState}
+      data-login-mode={loginMode}
       data-handoff-tone={cardTone}
       data-gate-kind={gateKind}
     >
@@ -354,10 +512,47 @@ function HandoffLoginCard({
         </div>
       </div>
 
+      {showLoginModeSwitch && badgeState !== "verified" && (
+        <div className="wb-login-mode-bar">
+          <span className="wb-login-mode-badge" data-mode={loginMode}>
+            {loginMode === "qr" ? "当前：二维码登录" : "当前：账号密码登录"}
+          </span>
+          <label className="wb-login-mode-toggle">
+            <input
+              type="checkbox"
+              checked={loginMode === "password"}
+              onChange={(event) => {
+                const nextMode: LoginMode = event.target.checked ? "password" : "qr";
+                setLoginMode(nextMode);
+                setShowFullViewport(nextMode === "password");
+              }}
+            />
+            <span>切换到账号密码登录</span>
+          </label>
+        </div>
+      )}
+
       <p className="wb-perm-desc">{cardDesc}</p>
 
+      {isPasswordMode && badgeState !== "verified" && (
+        <div className="wb-login-password-guide">
+          <div className="wb-login-live-status" data-state={badgeState} role="status">
+            <i className="wb-activity-dot" aria-hidden="true" />
+            <span>{passwordLiveStatusText}</span>
+          </div>
+          <ol className="wb-login-password-steps">
+            <li>在右侧原生浏览器窗口中填写账号、密码或短信验证码并点击登录。</li>
+            <li>凭据仅保留在官方网页内，绝不在左侧聊天框输入或传输给模型。</li>
+            <li>页面跳转成功后将自动核验并继续，也可点击下方按钮立即核验。</li>
+          </ol>
+        </div>
+      )}
+
       {activePreview ? (
-        <div className="wb-handoff-stage" data-mode={showingQr ? "qr" : "viewport"}>
+        <div
+          className="wb-handoff-stage"
+          data-mode={isPasswordMode ? "password" : showingQr ? "qr" : "viewport"}
+        >
           {showingQr ? (
             <div className="wb-handoff-qr-frame">
               <img
@@ -377,9 +572,13 @@ function HandoffLoginCard({
             <span className="wb-handoff-caption">
               {showingQr
                 ? "高清二维码预览（前台自动刷新 · 密码框已遮挡）"
-                : "实时页面画面（前台自动刷新 · 密码框已遮挡 · 不写入对话记录）"}
+                : isPasswordMode
+                  ? "右侧原生浏览器实时预览（密码框已脱敏遮挡 · 请直接在右侧输入）"
+                  : !hasQrPreview && showLoginModeSwitch
+                    ? "未检测到独立二维码，已显示完整页面预览（可勾选上方切换账号密码登录）"
+                    : "实时页面画面（前台自动刷新 · 密码框已遮挡 · 不写入对话记录）"}
             </span>
-            {hasQrPreview && status?.screenshot && (
+            {!isPasswordMode && hasQrPreview && status?.screenshot && (
               <button
                 type="button"
                 className="wb-handoff-toggle-btn"
@@ -393,7 +592,7 @@ function HandoffLoginCard({
       ) : (
         loading && (
           <div className="wb-handoff-placeholder" role="status">
-            正在获取当前页面实时二维码与状态…
+            {isPasswordMode ? "正在读取右侧浏览器登录状态…" : "正在获取当前页面实时二维码与状态…"}
           </div>
         )
       )}
@@ -423,7 +622,11 @@ function HandoffLoginCard({
           disabled={busy || checking}
           onClick={() => void refreshPreview()}
         >
-          {gateKind === "login_qr" || status?.hasQrCode ? "刷新二维码" : "刷新画面"}
+          {isPasswordMode
+            ? "刷新页面状态"
+            : gateKind === "login_qr" || status?.hasQrCode || !isAmberGate
+              ? "刷新二维码"
+              : "刷新画面"}
         </button>
         {verifyFailed && canResume && (
           <button
@@ -440,24 +643,27 @@ function HandoffLoginCard({
   );
 }
 
+export const InlineLoginCard = HandoffLoginCard;
+
 export function PermissionCards({
   view,
   command,
+  inlineHandoff = false,
 }: {
   view: ConversationView;
-  command(
-    path: string,
-    conversationId: string,
-    body: CommandMeta & Record<string, unknown>,
-  ): Promise<unknown>;
+  command: WorkbenchCommandFn;
+  inlineHandoff?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notes, setNotes] = useState<Record<string, string>>({});
-  const ids = useRef(new Map<string, string>());
+  const ids = useRef(new Map<string, WorkbenchUuid>());
   const submit = useCallback(
     async (path: string, body: Record<string, unknown>) => {
-      const key = JSON.stringify([path, body]);
+      // Scope idempotency key to the current lease epoch and clear it once accepted
+      // so a second handoff/resume cycle within the same run (e.g. JD -> Taobao -> PDD)
+      // never replays an already-consumed commandId as a silent no-op.
+      const key = JSON.stringify([path, body, view.lease.epoch]);
       const commandId = ids.current.get(key) ?? crypto.randomUUID();
       ids.current.set(key, commandId);
       setBusy(true);
@@ -468,19 +674,21 @@ export function PermissionCards({
           commandId,
           expectedVersion: view.conversation.version,
         });
+        ids.current.delete(key);
       } catch (e) {
         setError(String(e));
       } finally {
         setBusy(false);
       }
     },
-    [command, view.conversation.id, view.conversation.version],
+    [command, view.conversation.id, view.conversation.version, view.lease.epoch],
   );
   const pendingApprovals = view.approvals.filter((p) => p.status === "pending");
   const unknownActions = view.actions.filter((a) => a.outcome === "unknown");
   const activeRun = view.runs.find((r) => ["running", "interrupting", "suspended"].includes(r.status));
   const handoffRun =
     activeRun?.status === "suspended" && activeRun.reason === "handoff" ? activeRun : undefined;
+  const showHandoffCard = Boolean(handoffRun && !inlineHandoff);
   const manualActions =
     view.runs.at(-1)?.reason === "handoff"
       ? view.actions
@@ -490,7 +698,7 @@ export function PermissionCards({
 
   if (
     !error &&
-    !handoffRun &&
+    !showHandoffCard &&
     pendingApprovals.length === 0 &&
     unknownActions.length === 0 &&
     manualActions.length === 0
@@ -505,9 +713,9 @@ export function PermissionCards({
           {error}
         </p>
       )}
-      {handoffRun && (
+      {showHandoffCard && handoffRun && (
         <HandoffLoginCard
-          key={handoffRun.id}
+          key={`${handoffRun.id}:${view.lease.epoch}`}
           view={view}
           run={handoffRun}
           busy={busy}

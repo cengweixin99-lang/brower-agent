@@ -66,15 +66,47 @@ test("startup retries an unavailable API, reuses identities and preserves select
       }
       let json: unknown;
       if (path === "/healthz") json = { mode: "mock", name: "模拟模型" };
+      else if (path === "/workspaces/tree") {
+        json = {
+          defaultWorkspaceId: "w",
+          workspaces: [
+            {
+              id: "w",
+              name: "默认工作区",
+              rootPath: "/tmp/default",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              isDefault: true,
+              conversations: [],
+              defaultProfileId: "identity-a",
+            },
+          ],
+        };
+      } else if (path === "/scheduled-tasks") json = { tasks: [] };
       else if (path === "/profiles") {
         if (request.method() === "POST") profileWrites++;
         json = profiles;
-      } else if (path === "/conversations" && request.method() === "POST") {
+      } else if (
+        (path === "/conversations" || path === "/workspaces/w/conversations") &&
+        request.method() === "POST"
+      ) {
         created.push(request.postDataJSON() as { profileId: string });
         json = { id: "test-conversation" };
       } else if (path === "/conversations") json = [];
       else if (path === "/conversations/test-conversation" && inputView) json = inputView;
-      else if (path === "/conversations/test-conversation/messages" && inputView) {
+      else if (path === "/conversations/test-conversation/files") {
+        json = {
+          workspace: {
+            id: "w",
+            name: "默认工作区",
+            rootPath: "/tmp/default",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            isDefault: true,
+          },
+          conversationId: "test-conversation",
+          sessionRootPath: "/tmp/default/sessions/test-conversation",
+          files: [],
+        };
+      } else if (path === "/conversations/test-conversation/messages" && inputView) {
         answers.push((request.postDataJSON() as { text: string }).text);
         const run = inputView.runs[0];
         assert.ok(run);
@@ -89,9 +121,10 @@ test("startup retries an unavailable API, reuses identities and preserves select
       });
     });
     await page.goto(origin);
-    const create = page.getByRole("button", { name: "新对话", exact: true });
+    const createWorkspaceBtn = page.getByRole("button", { name: "新建工作区", exact: true });
+    const createSessionBtn = page.getByRole("button", { name: "新建首个会话", exact: true });
     await page.getByRole("status").filter({ hasText: "自动重试" }).waitFor();
-    assert.equal(await create.isDisabled(), true);
+    assert.equal(await createWorkspaceBtn.isDisabled(), true);
     await page.getByRole("button", { name: "打开设置", exact: true }).click();
     await page.getByRole("button", { name: /浏览器身份/ }).click();
     await page.waitForFunction(
@@ -106,7 +139,12 @@ test("startup retries an unavailable API, reuses identities and preserves select
     await select.selectOption("identity-b");
     available = false;
     await page.getByRole("status").filter({ hasText: "自动重试" }).waitFor({ timeout: 10000 });
-    assert.equal(await create.isDisabled(), true);
+    assert.equal(
+      await page.evaluate(
+        () => document.querySelector<HTMLButtonElement>('button[aria-label="新建工作区"]')?.disabled,
+      ),
+      true,
+    );
     assert.equal(await select.inputValue(), "identity-b", "offline does not clear chosen identity");
     available = true;
     await page.waitForFunction(
@@ -114,7 +152,7 @@ test("startup retries an unavailable API, reuses identities and preserves select
     );
     assert.equal(await select.inputValue(), "identity-b");
     await page.getByRole("button", { name: "关闭设置", exact: true }).click();
-    await create.click();
+    await createSessionBtn.click();
     await page.waitForURL("**/#test-conversation");
     assert.equal(created.length, 1);
     assert.equal(created[0]?.profileId, "identity-b");

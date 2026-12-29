@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBounds, DesktopCommand } from "./protocol.ts";
+import type { DesktopBounds, DesktopCommand, DesktopNotification } from "./protocol.ts";
 
 contextBridge.exposeInMainWorld("desktopBrowser", {
   state: () => ipcRenderer.invoke("browser:state"),
@@ -14,4 +14,19 @@ contextBridge.exposeInMainWorld("desktopBrowser", {
       ipcRenderer.off("browser:takeover-request", handler);
     };
   },
+  notify: (payload: DesktopNotification): Promise<boolean> =>
+    ipcRenderer.invoke("desktop-browser:notify", payload),
+  onFocusConversation: (listener: (conversationId: string) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, conversationId: unknown) => {
+      if (typeof conversationId === "string") listener(conversationId);
+    };
+    ipcRenderer.on("desktop-browser:focus-conversation", handler);
+    return () => {
+      ipcRenderer.off("desktop-browser:focus-conversation", handler);
+    };
+  },
+  pickDirectory: (): Promise<string | null> => ipcRenderer.invoke("desktop-browser:pick-directory"),
+  revealPath: (targetPath: string): Promise<boolean> =>
+    ipcRenderer.invoke("desktop-browser:reveal-path", targetPath),
+  focusUi: () => ipcRenderer.send("desktop-browser:focus-ui"),
 });

@@ -144,3 +144,151 @@ test("uploads need a trusted file capability, sensitive data stays manual and su
     "confirm",
   );
 });
+
+test("tab management actions (open_tab, switch_tab, close_tab) are L0 allow", () => {
+  for (const action of ["open_tab", "switch_tab", "close_tab"] as const) {
+    const decision = workbenchPermission({ ...facts, action }, false);
+    assert.equal(decision.level, "L0", action);
+    assert.equal(decision.decision, "allow", action);
+    assert.equal(workbenchPermission({ ...facts, action, secret: true }, true).level, "L3", action);
+  }
+});
+
+test("non-submitting form-filling steps (fill_section, ordinaryControl click, repeatable entries) allow at L1 without weakening submit/delete/payment L2-L3 guards", () => {
+  // 1. Batched fill_section allows at L1 when non-sensitive & non-highImpact, but gates on highImpact and secret
+  const sectionAllow = workbenchPermission({ ...facts, action: "fill_section", label: "工作经历" }, false);
+  assert.equal(sectionAllow.level, "L1");
+  assert.equal(sectionAllow.decision, "allow");
+  assert.equal(
+    workbenchPermission({ ...facts, action: "fill_section", highImpact: true }, true).decision,
+    "confirm",
+  );
+  assert.equal(
+    workbenchPermission({ ...facts, action: "fill_section", secret: true }, true).decision,
+    "manual",
+  );
+
+  // 2. Clicking ordinary radio/checkbox/combobox controls (ordinaryControl=true, non-submit, non-highImpact) allows at L1
+  const controlClick = workbenchPermission(
+    { ...facts, action: "click", ordinaryControl: true, label: "本科" },
+    false,
+  );
+  assert.equal(controlClick.level, "L1");
+  assert.equal(controlClick.decision, "allow");
+  // Consent / highImpact / submit controls stay confirm
+  assert.equal(
+    workbenchPermission({ ...facts, action: "click", ordinaryControl: false, label: "同意隐私政策" }, true)
+      .decision,
+    "confirm",
+  );
+  assert.equal(
+    workbenchPermission({ ...facts, action: "click", ordinaryControl: true, highImpact: true }, true)
+      .decision,
+    "confirm",
+  );
+  assert.equal(
+    workbenchPermission({ ...facts, action: "click", ordinaryControl: true, submit: true }, true).decision,
+    "confirm",
+  );
+
+  // 3. Safe non-submitting repeatable section & form-step controls allow at L1
+  for (const label of [
+    "添加工作经历",
+    "+ 添加教育经历",
+    "新增项目经历",
+    "Add experience",
+    "Add education",
+    "展开",
+    "收起",
+    "下一步",
+    "上一步",
+    "继续填写",
+    "Next step",
+  ]) {
+    const allow = workbenchPermission({ ...facts, action: "click", label }, false);
+    assert.equal(allow.level, "L1", label);
+    assert.equal(allow.decision, "allow", label);
+    // Same label with submit=true or highImpact=true stays L2 confirm!
+    assert.equal(
+      workbenchPermission({ ...facts, action: "click", label, submit: true }, true).decision,
+      "confirm",
+      `${label} submit`,
+    );
+    assert.equal(
+      workbenchPermission({ ...facts, action: "click", label, highImpact: true }, true).decision,
+      "confirm",
+      `${label} highImpact`,
+    );
+  }
+  assert.equal(
+    workbenchPermission({ ...facts, action: "click", formStep: true, label: "切换到教育背景" }, false)
+      .decision,
+    "allow",
+  );
+  assert.equal(
+    workbenchPermission({ ...facts, action: "click", formStep: true, label: "提交申请" }, true).decision,
+    "confirm",
+  );
+
+  // 4. Final submissions, irreversible mutations, and generic ambiguous buttons stay strictly L2 confirm
+  for (const label of [
+    "提交申请",
+    "提交简历",
+    "立即投递",
+    "确认提交",
+    "确认投递",
+    "Submit",
+    "Submit application",
+    "Apply now",
+    "删除经历",
+    "关闭",
+    "下一页",
+    "继续",
+    "Confirm",
+  ]) {
+    for (const grant of [false, true]) {
+      const gated = workbenchPermission({ ...facts, action: "click", label }, grant);
+      assert.equal(gated.level, "L2", label);
+      assert.equal(gated.decision, "confirm", label);
+    }
+  }
+  // Even with link=true, irreversible submission labels stay L2 confirm
+  assert.equal(
+    workbenchPermission({ ...facts, action: "click", link: true, label: "立即投递" }, true).decision,
+    "confirm",
+  );
+  // submit_application stays L2 confirm even with formStep/ordinaryControl/siteAuthorized
+  const submitApp = workbenchPermission(
+    { ...facts, action: "submit_application", formStep: true, ordinaryControl: true, label: "下一步" },
+    true,
+  );
+  assert.equal(submitApp.level, "L2");
+  assert.equal(submitApp.decision, "confirm");
+
+  // 5. Labeled non-sensitive fill, non-consent set_checked/select_option, and reversible UI controls allow at L1
+  assert.equal(workbenchPermission({ ...facts, action: "fill", label: "期望薪资" }, false).decision, "allow");
+  // Unlabeled or raw-tag-name fill stays L1 confirm
+  assert.equal(workbenchPermission({ ...facts, action: "fill", label: "INPUT" }, false).decision, "confirm");
+  assert.equal(
+    workbenchPermission({ ...facts, action: "set_checked", label: "接受调剂" }, false).decision,
+    "allow",
+  );
+  // Consent checkboxes stay L2 confirm even with set_checked
+  assert.equal(
+    workbenchPermission({ ...facts, action: "set_checked", label: "同意用户隐私协议" }, true).decision,
+    "confirm",
+  );
+  for (const label of ["编辑", "取消", "跳过", "筛选", "基本信息", "保存草稿", "Cancel", "Preview", "Edit"]) {
+    assert.equal(workbenchPermission({ ...facts, action: "click", label }, false).decision, "allow", label);
+    assert.equal(
+      workbenchPermission({ ...facts, action: "click", label, submit: true }, true).decision,
+      "confirm",
+      `${label} submit`,
+    );
+    assert.equal(
+      workbenchPermission({ ...facts, action: "click", label, highImpact: true }, true).decision,
+      "confirm",
+      `${label} highImpact`,
+    );
+  }
+});

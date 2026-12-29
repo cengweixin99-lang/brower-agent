@@ -4,7 +4,7 @@ import path from "node:path";
 import { RuntimeError } from "@pba/contracts/workbench";
 import { emit, errorFields, newContext } from "@pba/diagnostics";
 import { createWorkbenchStore } from "@pba/persistence/workbench";
-import { Runtime } from "@pba/runtime";
+import { Runtime, TaskScheduler, WorkspaceRegistry } from "@pba/runtime";
 import { Client, Connection, WorkflowExecutionAlreadyStartedError } from "@temporalio/client";
 import { dispatchRun } from "./dispatch.ts";
 import {
@@ -19,13 +19,27 @@ const queue = process.env.PBA_WORKBENCH_QUEUE ?? schema;
 if (!queue.startsWith("wb_")) throw new Error("Use a dedicated workbench queue");
 const store = createWorkbenchStore(process.env, schema);
 await store.initialize();
-const runtime = new Runtime(
-  store,
-  process.env.PBA_WORKSPACE_ID ?? "00000000-0000-4000-8000-000000000001",
-  randomUUID,
-);
-const connection = await Connection.connect({ address: process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233" });
-const client = new Client({ connection, namespace: process.env.TEMPORAL_NAMESPACE ?? "default" });
+const defaultWorkspaceId = process.env.PBA_WORKSPACE_ID ?? "00000000-0000-4000-8000-000000000001";
+const runtime = new Runtime(store, defaultWorkspaceId, randomUUID);
+const projectRoot = process.env.PBA_PROJECT_ROOT?.trim() || process.cwd();
+const dataDir = process.env.PBA_DATA_DIR?.trim() || path.join(projectRoot, ".data");
+const registry = new WorkspaceRegistry({ dataDir, defaultWorkspaceId });
+const dispatchRuntimes = new Map<string, Runtime>([[defaultWorkspaceId, runtime]]);
+function dispatchRuntimeFor(workspaceId: string): Runtime {
+  let cached = dispatchRuntimes.get(workspaceId);
+  if (!cached) {
+    cached = new Runtime(store, workspaceId, randomUUID);
+    dispatchRuntimes.set(workspaceId, cached);
+  }
+  return cached;
+}
+const localOrchestrator = process.env.PBA_ORCHESTRATOR === "local";
+const connection = localOrchestrator
+  ? null
+  : await Connection.connect({ address: process.env.TEMPORAL_ADDRESS ?? "127.0.0.1:7233" });
+const client = connection
+  ? new Client({ connection, namespace: process.env.TEMPORAL_NAMESPACE ?? "default" })
+  : null;
 const real = process.env.PBA_EXECUTION_MODE === "pi";
 const envFile = process.env.PBA_PROJECT_ROOT ? path.join(process.env.PBA_PROJECT_ROOT, ".env") : null;
 const bridgeFile =
@@ -55,16 +69,16 @@ async function readDesktopBridge(): Promise<DesktopBridgeInfo | null> {
   }
 }
 
-async function loadApiKeyFromKeychain(): Promise<void> {
+async function loadApiKeyFromKeychain(): Promise<boolean> {
   const bridge = await readDesktopBridge();
-  if (!bridge) return;
+  if (!bridge) return false;
   try {
     const response = await fetch(`${bridge.url}/secret/api-key`, {
       method: "GET",
       headers: { authorization: `Bearer ${bridge.token}` },
       signal: AbortSignal.timeout(3000),
     });
-    if (!response.ok) return;
+    if (!response.ok) return true;
     const data = (await response.json()) as {
       available?: boolean;
       configured?: boolean;
@@ -74,8 +88,10 @@ async function loadApiKeyFromKeychain(): Promise<void> {
       process.env.PBA_MODEL_API_KEY = data.apiKey.trim();
       keyStorage = "keychain";
     }
+    return true;
   } catch {
     // Fall back to .env when desktop bridge is unavailable.
+    return false;
   }
 }
 
@@ -98,7 +114,27 @@ async function saveApiKeyToKeychain(apiKey: string): Promise<boolean> {
   }
 }
 
-await loadApiKeyFromKeychain();
+let keychainTimer: ReturnType<typeof setInterval> | null = null;
+if (!(await loadApiKeyFromKeychain()) && bridgeFile) {
+  let retries = 0;
+  let checking = false;
+  keychainTimer = setInterval(() => {
+    if (checking) return;
+    checking = true;
+    retries++;
+    void loadApiKeyFromKeychain()
+      .then((reached) => {
+        if ((reached || retries >= 30) && keychainTimer) {
+          clearInterval(keychainTimer);
+          keychainTimer = null;
+        }
+      })
+      .finally(() => {
+        checking = false;
+      });
+  }, 500);
+  keychainTimer.unref();
+}
 
 function readSettings(): WorkbenchSettingsSnapshot {
   const key =
@@ -115,8 +151,8 @@ function readSettings(): WorkbenchSettingsSnapshot {
     baseUrl: process.env.PBA_MODEL_BASE_URL ?? "",
     keyConfigured: Boolean(key),
     keyStorage,
-    maxRequests: Number(process.env.PBA_RUN_MAX_REQUESTS ?? 24),
-    tokenBudget: Number(process.env.PBA_RUN_TOKEN_BUDGET ?? 200000),
+    maxRequests: Number(process.env.PBA_RUN_MAX_REQUESTS ?? 60),
+    tokenBudget: Number(process.env.PBA_RUN_TOKEN_BUDGET ?? 2_000_000),
     browserMode: process.env.PBA_BROWSER_MODE ?? "desktop",
     allowModelCalls: process.env.PBA_ALLOW_MODEL_CALLS === "true",
     editable: Boolean(envFile),
@@ -266,6 +302,39 @@ async function gatewayHandoffStatus(sessionId: string, withImage: boolean): Prom
   }
 }
 
+async function clearProfileData(profileId: string): Promise<{ ok: boolean; cleared: boolean }> {
+  const bridge = await readDesktopBridge();
+  if (!bridge) throw new RuntimeError("desktop_bridge_unavailable", 501);
+  try {
+    const response = await fetch(`${bridge.url}/profile/clear`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${bridge.token}`,
+      },
+      body: JSON.stringify({ profileId }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.status === 409) throw new RuntimeError("profile_in_use", 409);
+    if (response.status === 400) throw new RuntimeError("invalid_profile", 400);
+    if (!response.ok) throw new RuntimeError("profile_clear_failed", 502);
+    const data = (await response.json()) as { ok?: unknown; cleared?: unknown };
+    return { ok: data.ok === true, cleared: data.cleared === true };
+  } catch (error) {
+    if (error instanceof RuntimeError) throw error;
+    throw new RuntimeError("desktop_bridge_unavailable", 501);
+  }
+}
+
+const staticDir = process.env.PBA_WEB_STATIC_DIR?.trim();
+const scheduler = new TaskScheduler({
+  listWorkspaces: () => registry.list(),
+  runtimeFor: (workspaceId) => dispatchRuntimeFor(workspaceId),
+  onError: (error) => {
+    emit("api", "scheduler.tick", "error", errorFields(error), newContext());
+    console.warn("Workbench scheduler tick failed");
+  },
+});
 const server = workbenchServer(
   runtime,
   {
@@ -274,47 +343,61 @@ const server = workbenchServer(
   },
   settingsAdapter,
   gatewayHandoffStatus,
+  {
+    clearProfileData,
+    registry,
+    scheduler,
+    ...(staticDir ? { staticDir } : {}),
+  },
 );
 let busy = false;
-const timer = setInterval(() => {
-  if (busy) return;
-  busy = true;
-  void (async () => {
-    for (const item of await runtime.pending()) {
-      await dispatchRun(
-        item,
-        async (runId, trace) => {
-          try {
-            await client.workflow.start("conversationRun", {
-              taskQueue: queue,
-              workflowId: `${schema}/${item.runId}`,
-              workflowIdReusePolicy: "REJECT_DUPLICATE",
-              args: [runId, trace],
-            });
-          } catch (error) {
-            if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+const timer = client
+  ? setInterval(() => {
+      if (busy) return;
+      busy = true;
+      void (async () => {
+        for (const ws of await registry.list()) {
+          const wsRuntime = dispatchRuntimeFor(ws.id);
+          for (const item of await wsRuntime.pending()) {
+            await dispatchRun(
+              item,
+              async (runId, trace) => {
+                try {
+                  await client.workflow.start("conversationRun", {
+                    taskQueue: queue,
+                    workflowId: `${schema}/${item.runId}`,
+                    workflowIdReusePolicy: "REJECT_DUPLICATE",
+                    args: [runId, trace],
+                  });
+                } catch (error) {
+                  if (!(error instanceof WorkflowExecutionAlreadyStartedError)) throw error;
+                }
+              },
+              () => wsRuntime.delivered(item.id),
+            );
           }
-        },
-        () => runtime.delivered(item.id),
-      );
-    }
-  })()
-    .catch((error: unknown) => {
-      emit("api", "workflow.outbox.poll", "error", errorFields(error), newContext());
-      console.warn("Workbench dispatch unavailable; outbox retained");
-    })
-    .finally(() => {
-      busy = false;
-    });
-}, 200);
+        }
+      })()
+        .catch((error: unknown) => {
+          emit("api", "workflow.outbox.poll", "error", errorFields(error), newContext());
+          console.warn("Workbench dispatch unavailable; outbox retained");
+        })
+        .finally(() => {
+          busy = false;
+        });
+    }, 200)
+  : null;
 await server.listen({ host: "127.0.0.1", port: Number(process.env.PBA_WORKBENCH_API_PORT ?? 34100) });
+scheduler.start();
 let closing = false;
 async function close() {
   if (closing) return;
   closing = true;
-  clearInterval(timer);
+  if (keychainTimer) clearInterval(keychainTimer);
+  if (timer) clearInterval(timer);
+  await scheduler.stop();
   await server.close();
-  await connection.close();
+  if (connection) await connection.close();
   await store.close();
 }
 process.once("SIGTERM", () => {

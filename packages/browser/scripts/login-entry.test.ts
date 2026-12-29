@@ -523,3 +523,56 @@ test("captureScreenshot({ annotate: true }) overlays Set-of-Mark annotations and
     await browser.close();
   }
 });
+
+test("volatile analytics localStorage/cookies never invalidate read-only navigate bindings while still guarding clicks", async () => {
+  const browser = await chromium.launch({ headless: true, channel: "chromium" });
+  const page = await browser.newPage();
+  const workspace = new WorkspacePage(page);
+  await page.route("**/*", (route) =>
+    route.fulfill({
+      contentType: "text/html; charset=utf-8",
+      body: `<html><head><title>Dynamic Site</title></head><body><button type="button">Submit</button></body></html>`,
+    }),
+  );
+  try {
+    await page.goto("https://dynamic.example.com/article");
+    const navAction = { type: "navigate" as const, url: "https://cn.bing.com/search?q=agent" };
+    const firstNav = await workspace.inspect(navAction, "profile-1");
+    assert.equal(firstNav.binding.url, "https://cn.bing.com/search?q=agent");
+    // Simulate aggressive analytics script mutating localStorage & cookies between inspect and reinspect
+    await page.evaluate(() => {
+      localStorage.setItem("_analytics_ts", String(Date.now()));
+    });
+    await page
+      .context()
+      .addCookies([{ name: "tracker", value: String(Date.now()), url: "https://dynamic.example.com" }]);
+    const secondNav = await workspace.inspect(navAction, "profile-1");
+    assert.deepEqual(
+      secondNav.binding,
+      firstNav.binding,
+      "L0 navigate binding must remain stable across volatile page analytics storage/cookie writes",
+    );
+
+    // State-changing click bindings MUST still detect storage/cookie mutations!
+    const observed = await workspace.observe({
+      run: { workspaceId: "w", id: "r", epoch: 1 },
+      session: { id: "s" },
+    } as Execution);
+    const btn = observed.elements.find((e) => e.name === "Submit");
+    assert.ok(btn);
+    const clickAction = { type: "click" as const, target: btn.target };
+    const firstClick = await workspace.inspect(clickAction, "profile-1");
+    await page.evaluate(() => {
+      localStorage.setItem("session_user", "different-account");
+    });
+    const secondClick = await workspace.inspect(clickAction, "profile-1");
+    assert.notEqual(
+      secondClick.binding.fingerprint,
+      firstClick.binding.fingerprint,
+      "state-changing click binding must still invalidate when localStorage/cookies change",
+    );
+  } finally {
+    await workspace.observations.dispose();
+    await browser.close();
+  }
+});
