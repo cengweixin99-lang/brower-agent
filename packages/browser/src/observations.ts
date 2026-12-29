@@ -141,26 +141,48 @@ function collectFrame(limits: { text: number; elements: number }): FrameState {
             })
             .join(" ")
         : "";
-    // Some forms render a sibling paragraph instead of an associated <label>.
+    // Some forms render a sibling paragraph or form-item label instead of an associated <label>.
     // Only infer within a small container holding exactly this one visible
     // control. Never use input values, hidden errors, or a whole form's text.
     let nearbyLabel = "";
-    if (element.matches("input,textarea,select") && !labelled && !labels?.trim()) {
-      let parent = element.parentElement;
-      for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
-        if (parent.matches("form,body,html")) break;
-        const controls = Array.from(parent.querySelectorAll("input,textarea,select")).filter(visible);
-        if (controls.length !== 1 || controls[0] !== element) break;
-        const candidates = Array.from(parent.children).filter(
-          (child) => child.matches("p,label,dt") && visible(child) && !child.contains(element),
+    const isCombobox = element.getAttribute("role") === "combobox";
+    if ((element.matches("input,textarea,select") || isCombobox) && !labelled && !labels?.trim()) {
+      const formItem = element.closest(
+        '[class*="form-item" i],[class*="formItem" i],[class*="form-field" i],[class*="field-item" i]',
+      );
+      if (formItem && !formItem.matches("form,body,html")) {
+        const labelEl = Array.from(
+          formItem.querySelectorAll('label,[class*="label" i],[class*="title" i],dt'),
+        ).find(
+          (candidate) =>
+            visible(candidate) &&
+            !candidate.contains(element) &&
+            !element.contains(candidate) &&
+            !candidate.matches('[class*="error" i],[class*="tip" i],[class*="placeholder" i]'),
         );
-        if (candidates.length !== 1) continue;
-        const candidate = candidates[0];
-        if (!(candidate instanceof HTMLElement)) continue;
-        // biome-ignore lint/performance/useDomNodeTextContent: Hidden validation text must not become a label.
-        const value = candidate.innerText.replace(/\s+/g, " ").trim();
-        if (value && value.length <= 200) nearbyLabel = value;
-        break;
+        if (labelEl instanceof HTMLElement) {
+          // biome-ignore lint/performance/useDomNodeTextContent: Hidden validation text must not become a label.
+          const value = labelEl.innerText.replace(/\*/g, "").replace(/\s+/g, " ").trim();
+          if (value && value.length <= 120) nearbyLabel = value;
+        }
+      }
+      if (!nearbyLabel && element.matches("input,textarea,select")) {
+        let parent = element.parentElement;
+        for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
+          if (parent.matches("form,body,html")) break;
+          const controls = Array.from(parent.querySelectorAll("input,textarea,select")).filter(visible);
+          if (controls.length !== 1 || controls[0] !== element) break;
+          const candidates = Array.from(parent.children).filter(
+            (child) => child.matches("p,label,dt") && visible(child) && !child.contains(element),
+          );
+          if (candidates.length !== 1) continue;
+          const candidate = candidates[0];
+          if (!(candidate instanceof HTMLElement)) continue;
+          // biome-ignore lint/performance/useDomNodeTextContent: Hidden validation text must not become a label.
+          const value = candidate.innerText.replace(/\s+/g, " ").trim();
+          if (value && value.length <= 200) nearbyLabel = value;
+          break;
+        }
       }
     }
     // Input values are intentionally excluded, especially passwords and prefilled sensitive fields.
@@ -200,7 +222,7 @@ function collectFrame(limits: { text: number; elements: number }): FrameState {
     }
   }
   const interactive =
-    "a[href],button,input:not([type='hidden']):not([type='password']),textarea,select,summary,[contenteditable]:not([contenteditable='false']),[role='button'],[role='link'],[role='checkbox'],[role='radio'],[role='textbox'],[role='combobox'],[tabindex]:not([tabindex='-1'])";
+    "a[href],button,input:not([type='hidden']):not([type='password']),textarea,select,summary,[contenteditable]:not([contenteditable='false']),[role='button'],[role='link'],[role='checkbox'],[role='radio'],[role='textbox'],[role='combobox'],[role='option'],[tabindex]:not([tabindex='-1'])";
   for (let rootIndex = 0; rootIndex < roots.length; rootIndex++) {
     const root = roots[rootIndex];
     if (!root) continue;
@@ -370,6 +392,7 @@ export class PageObservations {
   }
   async capture(
     identity: ObservationIdentity,
+    options?: { includeScreenshot?: boolean },
   ): Promise<{ snapshot: ObservationSnapshot; screenshot: Buffer | null }> {
     if (this.busy) throw new ObservationError("observation_busy");
     if (this.disposed || this.page.isClosed()) throw new ObservationError("observation_unavailable");
@@ -423,21 +446,23 @@ export class PageObservations {
       if (!main) throw new ObservationError("observation_unavailable");
       const title = (await this.page.title()).slice(0, 2000);
       phase = "screenshot";
-      const screenshot = await this.page
-        .screenshot({
-          type: "png",
-          timeout: this.interactive ? 1000 : 5000,
-          fullPage: false,
-          mask: this.page.frames().map((frame) => frame.locator("input[type=password]")),
-          maskColor: "#000000",
-        })
-        .catch((error: unknown) => {
-          // A slow font/resource must not turn a confirmed browser action into an
-          // unknown outcome. The native view remains live; text/targets are still
-          // validated below, and no screenshot evidence is claimed when it failed.
-          if (this.interactive && !this.page.isClosed()) return null;
-          throw error;
-        });
+      const screenshot = options?.includeScreenshot
+        ? await this.page
+            .screenshot({
+              type: "png",
+              timeout: this.interactive ? 1000 : 5000,
+              fullPage: false,
+              mask: this.page.frames().map((frame) => frame.locator("input[type=password]")),
+              maskColor: "#000000",
+            })
+            .catch((error: unknown) => {
+              // A slow font/resource must not turn a confirmed browser action into an
+              // unknown outcome. The native view remains live; text/targets are still
+              // validated below, and no screenshot evidence is claimed when it failed.
+              if (this.interactive && !this.page.isClosed()) return null;
+              throw error;
+            })
+        : null;
       if (!(await this.unchanged(refs, generation)))
         throw new ObservationError("observation_changed", "validate");
       phase = "parse";
@@ -560,6 +585,24 @@ export class PageObservations {
       { identities, index: Number(target.elementId.slice(8)), fresh: randomUUID() },
     );
     return `${documentId}/${key}`;
+  }
+  async evaluateFrameNodes<T, A>(
+    frameId: string,
+    evaluator: (state: { nodes: Element[] }, arg: A) => T,
+    arg: A,
+  ): Promise<T | null> {
+    const current = this.current;
+    if (!current || this.disposed || this.page.isClosed()) return null;
+    const reference = current.refs.find(({ info }) => info.frameId === frameId);
+    if (!reference || reference.frame.isDetached()) return null;
+    try {
+      return await reference.handle.evaluate(
+        evaluator as (state: FrameState, arg: unknown) => T,
+        arg as unknown,
+      );
+    } catch {
+      return null;
+    }
   }
   async resolve(target: ElementTarget): Promise<ElementHandle<Element>> {
     await this.validate(target);

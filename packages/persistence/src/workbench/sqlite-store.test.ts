@@ -490,3 +490,167 @@ test("createWorkbenchStore selects SqliteWorkbenchStore when PBA_STORAGE_ENGINE=
     await store.close();
   }
 });
+
+test("archived or resolved orphan quarantined leases never deadlock new conversations on the same profile", async () => {
+  const store = new SqliteWorkbenchStore(":memory:");
+  await store.initialize();
+  try {
+    const runtime = new Runtime(store, randomUUID(), randomUUID);
+    const profileId = await runtime.createProfile(
+      { commandId: randomUUID(), expectedVersion: 0 },
+      "默认身份",
+    );
+    const oldConv = await runtime.createConversation(
+      { commandId: randomUUID(), expectedVersion: 0 },
+      profileId,
+      "对话 8",
+    );
+    const oldView0 = await runtime.view(oldConv);
+    const oldRun = await runtime.message(
+      oldConv,
+      { commandId: randomUUID(), expectedVersion: oldView0.conversation.version },
+      "搜一下资料",
+    );
+    const started = await runtime.start(oldRun);
+    assert.ok(started);
+    const action = await runtime.prepareAction(oldRun, started.lease.epoch, "search-1", {
+      type: "click",
+      target: {
+        observationId: randomUUID(),
+        documentId: randomUUID(),
+        frameId: randomUUID(),
+        elementId: randomUUID(),
+      },
+    });
+    await runtime.permissions.admit(
+      action.id,
+      makeBinding(profileId, randomUUID()),
+      { level: "L0", decision: "allow", reason: "Search click" },
+      async () => {},
+    );
+    await runtime.dispatch(action.id);
+    await runtime.settle(action.id, "unknown", "search_results_unverified");
+    await runtime.finish(oldRun, started.lease.epoch, "failed", "", "search_unverified", async () => {});
+    const afterFinish = await runtime.view(oldConv);
+    await runtime.stop(oldRun, {
+      commandId: randomUUID(),
+      expectedVersion: afterFinish.conversation.version,
+    });
+    await runtime.reconcileControls(async () => {});
+    const quarantinedView = await runtime.view(oldConv);
+    assert.equal(quarantinedView.lease.state, "quarantined");
+    assert.equal(quarantinedView.runs[0]?.status, "stopped");
+
+    // Simulate recovery clearing lease.runId while keeping lease.state="quarantined" (orphan quarantine)
+    await store.transaction(runtime.workspaceId, async (tx) => {
+      const lease = await tx.get("leases", quarantinedView.browser.id);
+      assert.ok(lease);
+      lease.runId = null;
+      await tx.put("leases", lease);
+    });
+
+    // A quarantined conversation must NOT block a sibling conversation on the same profile!
+    const newConv = await runtime.createConversation(
+      { commandId: randomUUID(), expectedVersion: 0 },
+      profileId,
+      "新对话",
+    );
+    const newView0 = await runtime.view(newConv);
+    const newRun = await runtime.message(
+      newConv,
+      { commandId: randomUUID(), expectedVersion: newView0.conversation.version },
+      "找一下资料",
+    );
+    assert.equal((await runtime.view(newConv)).blockingConversation, null);
+    const startedNew = await runtime.start(newRun);
+    assert.ok(
+      startedNew,
+      "sibling conversation must run concurrently without being blocked by quarantined oldConv",
+    );
+
+    // Resolving the unknown action immediately unlocks the orphan quarantined lease (even with runId=null)
+    await runtime.permissions.resolve(
+      action.id,
+      { commandId: randomUUID(), expectedVersion: quarantinedView.conversation.version },
+      "not_occurred",
+      "已核实未发生",
+    );
+    assert.equal((await runtime.view(oldConv)).lease.state, "idle");
+
+    // Also verify archiving an already-quarantined conversation releases its lease to idle
+    await store.transaction(runtime.workspaceId, async (tx) => {
+      const lease = await tx.get("leases", quarantinedView.browser.id);
+      assert.ok(lease);
+      lease.state = "quarantined";
+      await tx.put("leases", lease);
+    });
+    const beforeArchive = await runtime.view(oldConv);
+    await runtime.archiveConversation(
+      oldConv,
+      { commandId: randomUUID(), expectedVersion: beforeArchive.conversation.version },
+      true,
+    );
+    assert.equal((await runtime.view(oldConv)).lease.state, "idle");
+  } finally {
+    await store.close();
+  }
+});
+
+test("Runtime runs multiple distinct conversations concurrently up to maxConcurrentRuns and projects live status", async () => {
+  const store = new SqliteWorkbenchStore(":memory:");
+  await store.initialize();
+  try {
+    const runtime = new Runtime(store, randomUUID(), randomUUID, 2);
+    const profileId = await runtime.createProfile(
+      { commandId: randomUUID(), expectedVersion: 0 },
+      "并发身份",
+    );
+    const mk = async (title: string, prompt: string) => {
+      const convId = await runtime.createConversation(
+        { commandId: randomUUID(), expectedVersion: 0 },
+        profileId,
+        title,
+      );
+      const v = await runtime.view(convId);
+      const runId = await runtime.message(
+        convId,
+        { commandId: randomUUID(), expectedVersion: v.conversation.version },
+        prompt,
+      );
+      return { convId, runId };
+    };
+    const c1 = await mk("会话 A", "任务 A");
+    const c2 = await mk("会话 B", "任务 B");
+    const c3 = await mk("会话 C", "任务 C");
+
+    // First 2 conversations start and execute in parallel
+    const e1 = await runtime.start(c1.runId);
+    const e2 = await runtime.start(c2.runId);
+    assert.ok(e1);
+    assert.ok(e2);
+    assert.equal((await runtime.view(c1.convId)).lease.state, "agent");
+    assert.equal((await runtime.view(c2.convId)).lease.state, "agent");
+
+    // 3rd conversation queues because concurrency cap = 2, surfacing blockingConversation
+    assert.equal(await runtime.start(c3.runId), null);
+    const v3 = await runtime.view(c3.convId);
+    assert.equal(v3.blockingConversation?.state, "agent");
+
+    // Sidebar list projects live activeStatus for every conversation
+    const listed = await runtime.conversations();
+    assert.equal(listed.find((c) => c.id === c1.convId)?.activeStatus, "running");
+    assert.equal(listed.find((c) => c.id === c2.convId)?.activeStatus, "running");
+    assert.equal(listed.find((c) => c.id === c3.convId)?.activeStatus, "queued");
+
+    // As soon as c1 finishes, c3 immediately acquires a slot while c2 is still running
+    await runtime.finish(c1.runId, e1.lease.epoch, "completed", "完成 A", null, async () => {});
+    const e3 = await runtime.start(c3.runId);
+    assert.ok(e3, "3rd conversation must start immediately when a slot frees");
+    const listedAfter = await runtime.conversations();
+    assert.equal(listedAfter.find((c) => c.id === c1.convId)?.activeStatus, "completed");
+    assert.equal(listedAfter.find((c) => c.id === c2.convId)?.activeStatus, "running");
+    assert.equal(listedAfter.find((c) => c.id === c3.convId)?.activeStatus, "running");
+  } finally {
+    await store.close();
+  }
+});

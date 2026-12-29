@@ -10,14 +10,14 @@ import {
 } from "@earendil-works/pi-ai";
 import type { TokenUsage } from "@pba/contracts/workbench";
 import { createMockPiModel } from "./testing.ts";
-import { type ModelCallPort, meteredStream } from "./workbench-meter.ts";
+import { inputReservation, type ModelCallPort, meteredStream } from "./workbench-meter.ts";
 
 function ledger() {
   const events: string[] = [],
     receipts: (TokenUsage | null)[] = [];
   const calls: ModelCallPort = {
     reserve: async (r) => {
-      assert.ok(r.inputTokens >= 2048);
+      assert.ok(r.inputTokens >= 1024);
       assert.ok(r.outputTokens <= 4096);
       events.push("reserve");
       return "call";
@@ -86,7 +86,7 @@ test("refused requests expose exact canonical UTF-8 estimates without context co
         reserve: async (request, metrics) => {
           assert.ok(metrics);
           assert.equal(metrics.bytes, expectedBytes);
-          assert.equal(request.inputTokens, expectedBytes + 2048);
+          assert.equal(request.inputTokens, Math.ceil(expectedBytes / 2.5) + 1024);
           assert.equal(metrics.workspaceMessages, 1);
           assert.ok(metrics.userBytes > 0);
           assert.ok(!JSON.stringify(metrics).includes("秘密"));
@@ -173,7 +173,7 @@ test("Pi canonical request preserves system updates and tools without charging r
     assert.equal(getCurrentSystemPrompt(request.messages), getCurrentSystemPrompt(context.messages));
     assert.deepEqual(getCurrentTools(request.messages), getCurrentTools(context.messages));
     assert.equal(request.messages.filter((m) => m.role === "system").length, 1);
-    assert.equal(reserved, new TextEncoder().encode(JSON.stringify(request)).length + 2048);
+    assert.equal(reserved, Math.ceil(new TextEncoder().encode(JSON.stringify(request)).length / 2.5) + 1024);
     return { text: "done" };
   });
   const stream = await meteredStream(model.stream, {
@@ -183,7 +183,7 @@ test("Pi canonical request preserves system updates and tools without charging r
       assert.ok(metrics);
       assert.equal(metrics.estimatedInputTokens, r.inputTokens);
       assert.equal(metrics.estimatedOutputTokens, r.outputTokens);
-      assert.equal(metrics.bytes + 2048, reserved);
+      assert.equal(Math.ceil(metrics.bytes / 2.5) + 1024, reserved);
       assert.equal(metrics.messages, 1);
       assert.equal(metrics.workspaceMessages, 0);
       assert.equal(metrics.userBytes + metrics.assistantBytes + metrics.toolResultBytes, 0);
@@ -194,4 +194,39 @@ test("Pi canonical request preserves system updates and tools without charging r
   })(model.model, context);
   assert.equal((await stream.result()).stopReason, "stop");
   assert.equal(JSON.stringify(context), before);
+});
+
+test("inputReservation scales UTF-8 bytes conservatively by 1/2.5 and bounds image reservations", () => {
+  const payload = normalizeContext({
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "简历投递表单内容".repeat(2000) },
+          { type: "image", data: "A".repeat(40_000), mimeType: "image/jpeg" },
+        ],
+        timestamp: 0,
+      },
+    ],
+  });
+  const stripped = {
+    ...payload,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "简历投递表单内容".repeat(2000) },
+          { type: "image", mimeType: "image/jpeg" },
+        ],
+        timestamp: 0,
+      },
+    ],
+  };
+  const utf8Bytes = new TextEncoder().encode(JSON.stringify(stripped)).length;
+  const reserved = inputReservation(payload);
+  assert.equal(reserved, Math.ceil(utf8Bytes / 2.5) + 1024 + 1500);
+  assert.ok(
+    reserved < utf8Bytes * 0.5,
+    `expected realistic reservation well below 1 byte = 1 token (${reserved} vs ${utf8Bytes})`,
+  );
 });

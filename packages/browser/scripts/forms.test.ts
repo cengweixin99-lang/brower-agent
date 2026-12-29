@@ -236,3 +236,108 @@ test("verifyForm disambiguates duplicate labels across multi-form pages via uniq
     await browser.close();
   }
 });
+
+test("custom div[role=combobox] with portaled dropdown selects atomically without L2 approval stalls and verifies", async () => {
+  const browser = await chromium.launch({ headless: true, channel: "chromium" });
+  const page = await browser.newPage();
+  const workspace = new WorkspacePage(page);
+  try {
+    await page.setContent(
+      `<form>
+        <div class="ud__form-item">
+          <div class="ud__form-item-label">* 意向城市</div>
+          <div role="combobox" class="ud__select" tabindex="0">
+            <span class="ud__select-placeholder">请选择意向城市</span>
+            <span class="ud__select-view-value" hidden></span>
+            <input class="ud__select-search" type="text">
+          </div>
+        </div>
+        <button type="button" id="consent-btn">我已阅读并同意隐私政策</button>
+        <button type="submit" id="submit-btn">提交简历</button>
+      </form>
+      <div class="ud__select-dropdown" hidden>
+        <ul>
+          <li class="ud__select-option">北京</li>
+          <li class="ud__select-option">上海</li>
+        </ul>
+      </div>
+      <script>
+        const box = document.querySelector('.ud__select');
+        const dropdown = document.querySelector('.ud__select-dropdown');
+        const placeholder = document.querySelector('.ud__select-placeholder');
+        const valueEl = document.querySelector('.ud__select-view-value');
+        const search = document.querySelector('.ud__select-search');
+        box.addEventListener('click', () => {
+          dropdown.hidden = false;
+          box.setAttribute('aria-expanded', 'true');
+        });
+        search.addEventListener('input', () => {
+          const q = search.value.trim();
+          for (const li of dropdown.querySelectorAll('li')) {
+            li.hidden = !!q && !li.textContent.includes(q);
+          }
+        });
+        for (const li of dropdown.querySelectorAll('li')) {
+          li.addEventListener('click', () => {
+            valueEl.textContent = li.textContent.trim();
+            valueEl.hidden = false;
+            placeholder.hidden = true;
+            search.value = '';
+            dropdown.hidden = true;
+            box.setAttribute('aria-expanded', 'false');
+          });
+        }
+      </script>`,
+    );
+    const obs = await workspace.observe(execution);
+    const combobox = obs.elements.find((e) => e.role === "combobox");
+    assert.ok(combobox, "custom div[role=combobox] must be observed");
+    assert.equal(combobox.control?.kind, "combobox");
+    assert.equal(combobox.control?.label, "意向城市");
+    assert.equal(combobox.control?.valueState, "empty");
+    assert.deepEqual(combobox.control?.actions, ["select_option"]);
+
+    // Combobox select_option and click must be L1 allow (no focus-stealing L2 approval pause).
+    const selectInspected = await workspace.inspect(
+      { type: "select_option", target: combobox.target, text: "上海" },
+      "profile",
+    );
+    assert.equal(workbenchPermission(selectInspected.facts, false).decision, "allow");
+    const clickInspected = await workspace.inspect({ type: "click", target: combobox.target }, "profile");
+    assert.equal(workbenchPermission(clickInspected.facts, false).decision, "allow");
+
+    // Privacy consent & submit buttons must remain L2 confirm.
+    const consentBtn = obs.elements.find((e) => e.name.includes("同意隐私"));
+    const submitBtn = obs.elements.find((e) => e.name === "提交简历");
+    assert.ok(consentBtn && submitBtn);
+    assert.equal(
+      workbenchPermission(
+        (await workspace.inspect({ type: "click", target: consentBtn.target }, "profile")).facts,
+        false,
+      ).decision,
+      "confirm",
+    );
+    assert.equal(
+      workbenchPermission(
+        (await workspace.inspect({ type: "click", target: submitBtn.target }, "profile")).facts,
+        false,
+      ).decision,
+      "confirm",
+    );
+
+    // Single atomic select_option opens portal, picks 上海, commits, and passes verify_form.
+    workspace.formPlan = { url: page.url(), fields: [{ field: "意向城市", value: "上海" }] };
+    const selected = await workspace.perform(
+      { type: "select_option", target: combobox.target, text: "上海" },
+      async () => {},
+    );
+    assert.equal(selected, "上海");
+    await workspace.observe(execution);
+    const verified = JSON.parse(await workspace.perform({ type: "verify_form" }, async () => {}));
+    assert.equal(verified.complete, true, JSON.stringify(verified));
+    assert.equal(verified.fields[0].verified, true);
+  } finally {
+    await workspace.observations.dispose();
+    await browser.close();
+  }
+});

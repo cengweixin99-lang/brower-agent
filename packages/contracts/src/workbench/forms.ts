@@ -71,7 +71,10 @@ export function savedFormPlan(actions: Action[]): FormPlan | undefined {
   let plan: FormPlan | undefined;
   for (const a of actions) {
     if (a.request.type !== "form_plan" || a.outcome !== "succeeded" || !a.binding) continue;
-    plan ??= { url: a.binding.url, fields: [] };
+    if (!plan || plan.url !== a.binding.url) {
+      plan = { url: a.binding.url, fields: [...a.request.fields] };
+      continue;
+    }
     for (const field of a.request.fields) {
       const index = plan.fields.findIndex((f) => f.field === field.field);
       if (index < 0) plan.fields.push(field);
@@ -80,15 +83,29 @@ export function savedFormPlan(actions: Action[]): FormPlan | undefined {
   }
   return plan;
 }
+function isLegacyApplicationSubmitAction(action: Action): boolean {
+  if (action.outcome !== "succeeded") return false;
+  if (action.request.type === "submit_application") return true;
+  if (action.request.type !== "click") return false;
+  const label = action.binding?.label ?? "";
+  return (
+    action.permission?.decision === "confirm" ||
+    /提交|投递|确认申请|立即申请|发送申请|完成申请|submit|apply/i.test(label)
+  );
+}
 export function formCompletion(actions: Action[], goal: string, task?: TaskContract): string | null {
   if (task?.kind === "apply_job") {
+    if (!task.application) {
+      return actions.some(isLegacyApplicationSubmitAction)
+        ? null
+        : "application_submission_unverified: filling the form does not complete the application";
+    }
     const submission = actions.findLast(
       (a) => a.request.type === "submit_application" && a.outcome === "succeeded",
     );
     try {
       const proof = record(JSON.parse(submission?.result ?? "null"));
       if (
-        task.application &&
         proof.kind === "application_verification" &&
         proof.complete === true &&
         proof.jobId === task.application.jobId &&

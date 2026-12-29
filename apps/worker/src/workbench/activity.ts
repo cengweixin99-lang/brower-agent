@@ -27,8 +27,9 @@ import {
   toolReference,
   traceHeaders,
 } from "@pba/diagnostics";
-import { type Runtime, terminal } from "@pba/runtime";
+import { Runtime, terminal, type WorkspaceRegistry } from "@pba/runtime";
 import { workbenchMock } from "./mock.ts";
+import { readLiveRunBudget } from "./model.ts";
 import { previewPublisher } from "./preview.ts";
 export interface ExecutionModel {
   create: () => Parameters<typeof runWorkbenchPi>[0];
@@ -75,6 +76,11 @@ export async function syncApiKeyFromKeychain(
   }
 }
 
+export interface ExecutionWorkspaceOptions {
+  registry?: WorkspaceRegistry;
+  resolveRuntime?: (runId: string) => Promise<Runtime>;
+}
+
 export function createExecution(
   runtime: Runtime,
   gateway: string,
@@ -85,7 +91,56 @@ export function createExecution(
   chatPath = "/chat",
   configured?: ExecutionModel,
   previewUrl?: string,
+  workspaceOptions?: ExecutionWorkspaceOptions,
 ) {
+  const runtimeCache = new Map<string, Runtime>([[runtime.workspaceId, runtime]]);
+  const runWorkspaceCache = new Map<string, string>();
+
+  function runtimeForWorkspace(workspaceId: string): Runtime {
+    let cached = runtimeCache.get(workspaceId);
+    if (!cached) {
+      cached = new Runtime(runtime.store, workspaceId, runtime.newId, runtime.maxConcurrentRuns);
+      runtimeCache.set(workspaceId, cached);
+    }
+    return cached;
+  }
+
+  async function resolveRuntime(runId: string): Promise<Runtime> {
+    if (workspaceOptions?.resolveRuntime) return workspaceOptions.resolveRuntime(runId);
+    const registry = workspaceOptions?.registry;
+    if (!registry) return runtime;
+    const cachedWorkspace = runWorkspaceCache.get(runId);
+    if (cachedWorkspace) {
+      const target = runtimeForWorkspace(cachedWorkspace);
+      try {
+        await target.getExecution(runId);
+        return target;
+      } catch (error) {
+        if (!(error instanceof RuntimeError && error.statusCode === 404)) throw error;
+        runWorkspaceCache.delete(runId);
+      }
+    }
+    try {
+      await runtime.getExecution(runId);
+      runWorkspaceCache.set(runId, runtime.workspaceId);
+      return runtime;
+    } catch (error) {
+      if (!(error instanceof RuntimeError && error.statusCode === 404)) throw error;
+    }
+    for (const workspace of await registry.list()) {
+      if (workspace.id === runtime.workspaceId) continue;
+      const candidate = runtimeForWorkspace(workspace.id);
+      try {
+        await candidate.getExecution(runId);
+        runWorkspaceCache.set(runId, workspace.id);
+        return candidate;
+      } catch (error) {
+        if (!(error instanceof RuntimeError && error.statusCode === 404)) throw error;
+      }
+    }
+    return runtime;
+  }
+
   const initialApiKey = process.env.PBA_MODEL_API_KEY?.trim() ?? "";
   let refreshedModel: { apiKey: string; model: ReturnType<typeof createWorkbenchModel> } | undefined;
   async function resolveRunModel(): Promise<Parameters<typeof runWorkbenchPi>[0]> {
@@ -106,11 +161,16 @@ export function createExecution(
     }
     return configured.create();
   }
-  async function post<T>(path: string, body: unknown, timeoutMs = 20000): Promise<T> {
+  async function post<T>(path: string, body: unknown, timeoutMs = 20000, workspaceId?: string): Promise<T> {
     return span("worker", `gateway${path}`, correlation(body), async () => {
       const response = await fetch(`${gateway}${path}`, {
         method: "POST",
-        headers: { ...traceHeaders(), authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: {
+          ...traceHeaders(),
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          ...(workspaceId ? { "x-pba-workspace-id": workspaceId } : {}),
+        },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -130,7 +190,14 @@ export function createExecution(
     retry = false,
   ): Promise<ExecutionResult> {
     return span("worker", "run.attempt", { runId }, async () => {
-      const prior = await runtime.getExecution(runId);
+      const activeRuntime = await resolveRuntime(runId);
+      const wsId = activeRuntime.workspaceId;
+      const gatewayPost = <T>(endpoint: string, body: unknown, timeoutMs = 20000): Promise<T> =>
+        post<T>(endpoint, body, timeoutMs, wsId);
+      const workspaceFiles = workspaceOptions?.registry
+        ? await workspaceOptions.registry.files(wsId).catch(() => null)
+        : null;
+      const prior = await activeRuntime.getExecution(runId);
       if (terminal(prior.run.status)) return "end";
       if (prior.run.status === "suspended") return { retryAfterMs: 1500 };
       const retryAt = prior.run.modelRecovery?.retryAt;
@@ -138,8 +205,8 @@ export function createExecution(
         return { retryAfterMs: retryAt - Date.now() };
       const recovering = (retry || !!retryAt) && prior.run.status === "running";
       const e = recovering
-        ? await post<Execution | null>("/recover", { runId, epoch: prior.run.epoch })
-        : await runtime.start(runId);
+        ? await gatewayPost<Execution | null>("/recover", { runId, epoch: prior.run.epoch })
+        : await activeRuntime.start(runId);
       if (!e) return "queued";
       const scope = context();
       if (scope) {
@@ -158,7 +225,7 @@ export function createExecution(
       const timer = setInterval(() => {
         if (checking) return;
         checking = true;
-        void runtime
+        void activeRuntime
           .assertCurrent(runId, e.run.epoch)
           .catch((cause: unknown) => {
             if (!(cause instanceof RuntimeError && cause.message === "execution_revoked"))
@@ -184,14 +251,14 @@ export function createExecution(
         }
       };
       try {
-        await durable(() => post("/acquire", { runId, epoch: e.run.epoch }));
-        const view = await durable(() => runtime.view(e.run.conversationId));
-        const pending = await durable(() => runtime.permissions.pending(runId));
+        await durable(() => gatewayPost("/acquire", { runId, epoch: e.run.epoch }));
+        const view = await durable(() => activeRuntime.view(e.run.conversationId));
+        const pending = await durable(() => activeRuntime.permissions.pending(runId));
         const continuation = pending
           ? {
               action: pending,
               receipt: await durable(async () => {
-                const receipt = await post<ToolReceipt>(
+                const receipt = await gatewayPost<ToolReceipt>(
                   "/resume-action",
                   {
                     runId,
@@ -210,7 +277,15 @@ export function createExecution(
             }
           : undefined;
         const model = await resolveRunModel();
-        const limit = configured?.limit ?? budgetLimitMicros;
+        const liveBudget = configured
+          ? await readLiveRunBudget(process.env, {
+              limit: configured.limit,
+              maxRequests: configured.maxRequests,
+            })
+          : null;
+        const existingBudget = await durable(() => activeRuntime.tx((tx) => tx.get("budgets", runId)));
+        const limit = existingBudget?.limitMicros ?? liveBudget?.limit ?? budgetLimitMicros;
+        const maxRequests = liveBudget?.maxRequests ?? configured?.maxRequests;
         // The launcher injects real transport and an explicit budget; fixtures remain opt-in.
         const pricing: PriceSchedule = configured?.pricing ?? {
           provider: model.model.provider,
@@ -219,7 +294,8 @@ export function createExecution(
           currency: "TEST",
           rates: { input: 1_000_000, output: 2_000_000, cacheRead: 250_000, cacheWrite: 1_000_000 },
         };
-        await durable(() => runtime.billing.configure(runId, e.run.epoch, pricing.currency, limit));
+        await durable(() => activeRuntime.billing.configure(runId, e.run.epoch, pricing.currency, limit));
+        const sessionFiles = workspaceFiles ? workspaceFiles.forConversation(e.run.conversationId) : null;
         summary = await runWorkbenchPi(
           model,
           {
@@ -232,39 +308,80 @@ export function createExecution(
               );
               if (failed)
                 modelRetryAt = await durable(() =>
-                  runtime.recovery.modelFailure(
+                  activeRuntime.recovery.modelFailure(
                     runId,
                     e.run.epoch,
                     failed.id,
                     retryableModelFailure(detail),
                     notice,
                     detail.retryAfterMs,
-                    configured?.maxRequests,
+                    maxRequests,
                   ),
                 );
               else {
-                await durable(() => runtime.pauseModel(runId, e.run.epoch, notice));
+                await durable(() => activeRuntime.pauseModel(runId, e.run.epoch, notice));
                 modelRetryAt = null;
               }
             },
             preview: (text) => preview?.update(text),
+            ...(sessionFiles
+              ? {
+                  attachments: async () => {
+                    const items = await sessionFiles.listAttachments();
+                    return items.map((item) => ({
+                      id: item.id,
+                      name: item.name,
+                      mimeType: item.mimeType,
+                      size: item.size,
+                      excerpt: item.extractedText,
+                    }));
+                  },
+                  sessionFiles: async () => {
+                    const entries = await sessionFiles.listFiles();
+                    return entries.map((entry) => ({
+                      path: entry.path,
+                      name: entry.name,
+                      size: entry.size,
+                      kind: entry.kind,
+                    }));
+                  },
+                  writeWorkspaceFile: async (filePath: string, content: string) => {
+                    const written = await sessionFiles.writeArtifact(filePath, content);
+                    emit("worker", "workspace.file_written", "info", {
+                      attributes: { bytes: written.size, action: "write_workspace_file" },
+                    });
+                    return { path: written.path, size: written.size };
+                  },
+                  listWorkspaceFiles: async (subdir?: string) => {
+                    const entries = await sessionFiles.listFiles(subdir);
+                    return entries.map((entry) => ({
+                      path: entry.path,
+                      name: entry.name,
+                      size: entry.size,
+                      kind: entry.kind,
+                    }));
+                  },
+                  readWorkspaceFile: (filePath: string, offset?: number, limit?: number) =>
+                    sessionFiles.readTextFile(filePath, offset, limit),
+                }
+              : {}),
             memory: {
-              load: () => durable(() => runtime.memory.load(runId)),
+              load: () => durable(() => activeRuntime.memory.load(runId)),
               save: (summary, version) =>
-                durable(() => runtime.memory.save(runId, e.run.epoch, summary, version)),
-              status: (phase) => durable(() => runtime.memory.status(runId, e.run.epoch, phase)),
-              sources: () => durable(() => runtime.memory.sources(runId)),
-              read: (id, offset, limit) => durable(() => runtime.memory.read(runId, id, offset, limit)),
-              search: (query) => durable(() => runtime.memory.search(runId, query)),
-              pause: (message) => durable(() => runtime.pauseContext(runId, e.run.epoch, message)),
+                durable(() => activeRuntime.memory.save(runId, e.run.epoch, summary, version)),
+              status: (phase) => durable(() => activeRuntime.memory.status(runId, e.run.epoch, phase)),
+              sources: () => durable(() => activeRuntime.memory.sources(runId)),
+              read: (id, offset, limit) => durable(() => activeRuntime.memory.read(runId, id, offset, limit)),
+              search: (query) => durable(() => activeRuntime.memory.search(runId, query)),
+              pause: (message) => durable(() => activeRuntime.pauseContext(runId, e.run.epoch, message)),
             },
-            checkReading: (summary) => durable(() => runtime.checkReading(runId, summary)),
-            reading: () => durable(() => runtime.reading(runId)),
+            checkReading: (summary) => durable(() => activeRuntime.checkReading(runId, summary)),
+            reading: () => durable(() => activeRuntime.reading(runId)),
             remainingRequests: () =>
-              durable(() => runtime.billing.remainingRequests(runId, e.run.epoch, configured?.maxRequests)),
+              durable(() => activeRuntime.billing.remainingRequests(runId, e.run.epoch, maxRequests)),
             inputAllowance: () =>
               durable(() =>
-                runtime.billing.inputAllowance(
+                activeRuntime.billing.inputAllowance(
                   runId,
                   e.run.epoch,
                   pricing,
@@ -378,19 +495,19 @@ export function createExecution(
               },
               reserve: (request, metrics) => {
                 // Give even rejected attempts their own identity, never the previous call's ID.
-                const id = runtime.newId();
+                const id = activeRuntime.newId();
                 return span("worker", "model.reserve", { modelCallId: id }, async () => {
                   if (metrics) emit("worker", "model.context.prepared", "info", { attributes: metrics });
                   try {
                     return await durable(() =>
-                      runtime.billing.reserve(
+                      activeRuntime.billing.reserve(
                         id,
                         runId,
                         e.run.epoch,
                         request,
                         pricing,
                         limit,
-                        configured?.maxRequests,
+                        maxRequests,
                       ),
                     );
                   } catch (cause) {
@@ -402,7 +519,7 @@ export function createExecution(
               },
               dispatch: async (id) => {
                 await span("worker", "model.dispatch", { modelCallId: id }, () =>
-                  durable(() => runtime.billing.dispatch(id, runId, e.run.epoch)),
+                  durable(() => activeRuntime.billing.dispatch(id, runId, e.run.epoch)),
                 );
                 const parent = context();
                 if (parent) parent.modelCallId = id;
@@ -413,10 +530,10 @@ export function createExecution(
               },
               settle: async (id, usage, reason) => {
                 await span("worker", "model.settle", { modelCallId: id }, () =>
-                  durable(() => runtime.billing.settle(id, runId, usage, reason)),
+                  durable(() => activeRuntime.billing.settle(id, runId, usage, reason)),
                 );
                 if (completedCalls.delete(id)) {
-                  await durable(() => runtime.recovery.modelSucceeded(runId, e.run.epoch));
+                  await durable(() => activeRuntime.recovery.modelSucceeded(runId, e.run.epoch));
                   failedCall = undefined;
                 }
                 const call = modelCalls.get(id);
@@ -447,19 +564,21 @@ export function createExecution(
               },
               cancel: (id) =>
                 span("worker", "model.cancel", { modelCallId: id }, () =>
-                  durable(() => runtime.billing.cancel(id, runId)),
+                  durable(() => activeRuntime.billing.cancel(id, runId)),
                 ),
             },
             sessionKey: e.run.conversationId,
             observe: async () => {
-              const page = await durable(() => post<PageState>("/observe", { runId, epoch: e.run.epoch }));
+              const page = await durable(() =>
+                gatewayPost<PageState>("/observe", { runId, epoch: e.run.epoch }),
+              );
               const scope = context();
               if (scope) scope.observationId = page.id;
               return page;
             },
             captureScreenshot: (options?: { annotate?: boolean }) =>
               durable(() =>
-                post<{
+                gatewayPost<{
                   data: string;
                   mimeType: "image/jpeg";
                   url: string;
@@ -472,7 +591,7 @@ export function createExecution(
                 }),
               ),
             plan: (questions) =>
-              durable(() => post<Progress>("/chat-plan", { runId, epoch: e.run.epoch, questions })),
+              durable(() => gatewayPost<Progress>("/chat-plan", { runId, epoch: e.run.epoch, questions })),
             act: (toolCallId, action) =>
               span(
                 "worker",
@@ -480,7 +599,7 @@ export function createExecution(
                 { ...tools.get(toolReference(toolCallId))?.scope, toolCallId: toolReference(toolCallId) },
                 () =>
                   durable(async () => {
-                    const receipt = await post<ToolReceipt>(
+                    const receipt = await gatewayPost<ToolReceipt>(
                       "/action",
                       {
                         runId,
@@ -503,26 +622,34 @@ export function createExecution(
                 durable(async () => {
                   await boundary("before_checkpoint", runId, messages.at(-1));
                   abort.signal.throwIfAborted();
-                  await runtime.checkpoint(runId, e.run.epoch, messages);
+                  await activeRuntime.checkpoint(runId, e.run.epoch, messages);
                   await boundary("after_checkpoint", runId, messages.at(-1));
                 }),
               ),
             pauseExecution: (reason, prompt) =>
-              durable(() => runtime.pauseExecution(runId, e.run.epoch, prompt, reason)),
-            requestInput: async (prompt) => {
-              await durable(() => post("/request-input", { runId, epoch: e.run.epoch, prompt }));
+              durable(() => activeRuntime.pauseExecution(runId, e.run.epoch, prompt, reason)),
+            requestInput: async (prompt, inputOptions) => {
+              await durable(() =>
+                gatewayPost("/request-input", {
+                  runId,
+                  epoch: e.run.epoch,
+                  prompt,
+                  ...(inputOptions?.options ? { options: inputOptions.options } : {}),
+                  ...(inputOptions?.multiSelect ? { multiSelect: true } : {}),
+                }),
+              );
             },
             handoff: async (prompt) => {
-              await durable(() => post("/handoff", { runId, epoch: e.run.epoch, prompt }));
+              await durable(() => gatewayPost("/handoff", { runId, epoch: e.run.epoch, prompt }));
             },
           },
           e.run.goal,
           view.messages.filter((m) => m.runId !== runId).map((m) => ({ role: m.role, text: m.text })),
           abort.signal,
-          await durable(() => runtime.context(runId)),
+          await durable(() => activeRuntime.context(runId)),
           continuation,
           recovering || e.run.restoreCheckpoint
-            ? await durable(() => runtime.recovery.checkpoint(runId))
+            ? await durable(() => activeRuntime.recovery.checkpoint(runId))
             : undefined,
         );
       } catch (cause) {
@@ -564,14 +691,14 @@ export function createExecution(
       // Acquisition may reach the native bridge even if its response is lost.
       // Never release the durable lease until the gateway confirms quiescence.
       await boundary("before_complete", runId, null);
-      await post("/complete", {
+      await gatewayPost("/complete", {
         runId,
         epoch: e.run.epoch,
         status: error ? "failed" : "completed",
         summary,
         error,
       });
-      const final = (await runtime.getExecution(runId)).run;
+      const final = (await activeRuntime.getExecution(runId)).run;
       emit("worker", "run.result", final.status === "failed" ? "error" : "info", {
         attributes: { outcome: final.status, reason: final.reason ?? "" },
       });

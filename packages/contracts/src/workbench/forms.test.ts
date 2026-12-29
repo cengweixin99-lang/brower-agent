@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { orderedFields } from "./form-execution.ts";
-import { formCompletion, formTask, parseFormFields } from "./forms.ts";
+import { formCompletion, formTask, parseFormFields, savedFormPlan } from "./forms.ts";
 import { type Action, parseAction } from "./index.ts";
 import { legacyTaskContract, parseTaskContract } from "./task.ts";
 
@@ -161,4 +161,50 @@ test("section dependencies and application contracts cannot weaken completion", 
     submitted("1", "https://example.com/receipt", ""),
   ])
     assert.match(formCompletion(bad, "完成", task) ?? "", /submission_unverified/);
+});
+
+test("multi-page form_plan replaces stale search-page plan and legacy apply_job completes after submit click", () => {
+  const multiPage = [
+    {
+      request: { type: "form_plan", fields: [{ field: "搜索职位", value: "全栈" }] },
+      outcome: "succeeded",
+      binding: { url: "https://jobs.example/campus/position" },
+    },
+    {
+      request: { type: "form_plan", fields: [{ field: "姓名", value: "曾维鑫" }] },
+      outcome: "succeeded",
+      binding: { url: "https://jobs.example/campus/resume/123/apply" },
+    },
+    {
+      request: { type: "form_plan", fields: [{ field: "邮箱", value: "a@example.com" }] },
+      outcome: "succeeded",
+      binding: { url: "https://jobs.example/campus/resume/123/apply" },
+    },
+  ] as Action[];
+  assert.deepEqual(savedFormPlan(multiPage), {
+    url: "https://jobs.example/campus/resume/123/apply",
+    fields: [
+      { field: "姓名", value: "曾维鑫" },
+      { field: "邮箱", value: "a@example.com" },
+    ],
+  });
+
+  const legacyApply = parseTaskContract(legacyTaskContract("帮我去字节投递一下简历"));
+  assert.equal(legacyApply.kind, "apply_job");
+  assert.equal(legacyApply.application, undefined);
+  assert.match(
+    formCompletion(multiPage, "帮我去字节投递一下简历", legacyApply) ?? "",
+    /submission_unverified/,
+  );
+
+  const withSubmitClick = [
+    ...multiPage,
+    {
+      request: { type: "click" },
+      outcome: "succeeded",
+      binding: { url: "https://jobs.example/campus/resume/123/apply", label: "提交简历" },
+      permission: { decision: "confirm", level: "L2" },
+    },
+  ] as Action[];
+  assert.equal(formCompletion(withSubmitClick, "帮我去字节投递一下简历", legacyApply), null);
 });

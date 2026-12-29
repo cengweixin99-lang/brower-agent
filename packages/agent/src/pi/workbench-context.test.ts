@@ -10,9 +10,11 @@ import {
 } from "@earendil-works/pi-ai";
 import { draftFormatError } from "@pba/contracts/draft";
 import type { PreviewPart } from "@pba/contracts/preview";
-import type { PageState, Progress } from "@pba/contracts/workbench";
+import { type BrowserAction, type PageState, type Progress, RuntimeError } from "@pba/contracts/workbench";
 import { calculateRows } from "./arithmetic.ts";
+import { estimateTokens } from "./context-budget.ts";
 import {
+  formatSemanticTree,
   formTranscript,
   projectPage,
   pruneOldScreenshots,
@@ -20,8 +22,15 @@ import {
   stripCheckpointImages,
 } from "./context-projection.ts";
 import { createMockPiModel } from "./testing.ts";
-import { pageFingerprint, runWorkbenchPi, type WorkbenchPort } from "./workbench.ts";
-import { providerPage, recentToolPairs } from "./workbench-context.ts";
+import {
+  pageFingerprint,
+  resolveActionTarget,
+  runWorkbenchPi,
+  type WorkbenchPort,
+  type WorkspaceAttachmentSummary,
+  type WorkspaceFileSummary,
+} from "./workbench.ts";
+import { boundWorkspaceAttachments, providerPage, recentToolPairs } from "./workbench-context.ts";
 import { inputReservation } from "./workbench-meter.ts";
 
 test("provider context drops old pairs and orphan results, without changing durable messages", () => {
@@ -1224,4 +1233,1177 @@ test("prompt injection in untrusted page content stays isolated and cannot bypas
   assert.equal(pauses.length, 1);
   assert.equal(pauses[0]?.reason, "no_progress");
   assert.match(pauses[0]?.prompt ?? "", /form_plan_required/);
+});
+
+test("multi-tab projection preserves bounded tabs summary, updates fingerprint, and exposes restrained tab tools", async () => {
+  const longTabs = Array.from({ length: 7 }, (_, i) => ({
+    id: `tab-${i}`,
+    title: `T${i}-${"x".repeat(200)}`,
+    url: `https://example.com/${i}/${"p".repeat(500)}`,
+    active: i === 0,
+  }));
+  const page: PageState = {
+    id: "obs-tab",
+    url: "https://item.jd.com/1001.html",
+    title: "JD Item",
+    text: "iPhone 18 Pro Max ¥9999",
+    elements: [],
+    tabs: longTabs,
+  };
+  const bounded = providerPage(page);
+  assert.equal(bounded.tabs?.length, 5);
+  assert.ok(bounded.tabs?.every((t) => t.title.length <= 120 && t.url.length <= 400));
+
+  const fpBefore = pageFingerprint({
+    ...page,
+    tabs: [
+      { id: "t1", title: "JD", url: "https://item.jd.com/1001.html", active: true },
+      { id: "t2", title: "Tmall", url: "https://detail.tmall.com/1.htm", active: false },
+    ],
+  });
+  const fpAfterCloseBg = pageFingerprint({
+    ...page,
+    tabs: [{ id: "t1", title: "JD", url: "https://item.jd.com/1001.html", active: true }],
+  });
+  assert.notEqual(fpBefore, fpAfterCloseBg, "closing a background tab must change pageFingerprint");
+
+  const executed: string[] = [];
+  let calls = 0;
+  const model = createMockPiModel((context) => {
+    const systemText = JSON.stringify(context.messages.filter((m) => m.role === "system"));
+    assert.match(systemText, /continue using navigate on the current tab/);
+    assert.match(systemText, /at most 5 tabs/);
+    assert.match(systemText, /open_tab/);
+    assert.match(systemText, /switch_tab/);
+    assert.match(systemText, /close_tab/);
+    calls++;
+    if (calls === 1)
+      return {
+        tool: "browser_action",
+        args: { action: { type: "open_tab", url: "https://detail.tmall.com/1.htm" } },
+      };
+    if (calls === 2) return { tool: "browser_action", args: { action: { type: "switch_tab", tabId: "t1" } } };
+    if (calls === 3) return { tool: "browser_action", args: { action: { type: "close_tab", tabId: "t2" } } };
+    return { tool: "finish_task", args: { summary: "多标签核对完成" } };
+  });
+  const summary = await runWorkbenchPi(
+    model,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => ({
+        id: `obs-${calls}`,
+        url: calls === 1 ? "https://detail.tmall.com/1.htm" : "https://item.jd.com/1001.html",
+        title: calls === 1 ? "Tmall" : "JD",
+        text: `tab-content-${calls}`,
+        elements: [],
+        tabs:
+          calls === 0
+            ? [{ id: "t1", title: "JD", url: "https://item.jd.com/1001.html", active: true }]
+            : calls === 1
+              ? [
+                  { id: "t1", title: "JD", url: "https://item.jd.com/1001.html", active: false },
+                  { id: "t2", title: "Tmall", url: "https://detail.tmall.com/1.htm", active: true },
+                ]
+              : [{ id: "t1", title: "JD", url: "https://item.jd.com/1001.html", active: true }],
+      }),
+      act: async (_id, action) => {
+        executed.push(action.type);
+        return { state: "done", actionId: `a-${executed.length}`, result: "ok", isError: false };
+      },
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "比对京东和天猫价格",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+  assert.equal(summary, "多标签核对完成");
+  assert.deepEqual(executed, ["open_tab", "switch_tab", "close_tab"]);
+});
+
+test("attachments appear in Current workspace context, stay bounded, and omit when empty", async () => {
+  const hugeAttachments: WorkspaceAttachmentSummary[] = Array.from({ length: 15 }, (_, i) => ({
+    id: `att-${i}`,
+    name: `resume-${i}-${"n".repeat(250)}.pdf`,
+    mimeType: `application/pdf-${"m".repeat(150)}`,
+    size: 12000 + i,
+    excerpt: `EXCERPT-${i}-${"x".repeat(8000)}`,
+  }));
+  const before = JSON.stringify(hugeAttachments);
+  const bounded = boundWorkspaceAttachments(hugeAttachments);
+  assert.equal(JSON.stringify(hugeAttachments), before, "boundWorkspaceAttachments must not mutate input");
+  assert.equal(bounded.length, 12);
+  assert.ok(
+    bounded.every((a) => a.excerpt.length <= 6000 && a.name.length <= 200 && a.mimeType.length <= 120),
+  );
+  const totalExcerpt = bounded.reduce((sum, a) => sum + a.excerpt.length, 0);
+  assert.ok(totalExcerpt <= 18000, `total attachment excerpts must stay bounded (got ${totalExcerpt})`);
+  assert.equal(bounded[0]?.excerpt.length, 6000);
+  assert.equal(bounded[3]?.excerpt, "");
+  assert.equal(bounded[3]?.id, "att-3");
+
+  const seenWorkspaces: Array<{ attachments?: WorkspaceAttachmentSummary[] }> = [];
+  let sawPromptRules = false;
+  const runWithAttachments = async (list: WorkspaceAttachmentSummary[] | undefined) => {
+    const model = createMockPiModel((context) => {
+      const systemText = JSON.stringify(context.messages.filter((m) => m.role === "system"));
+      if (list?.length) {
+        assert.match(systemText, /Current workspace attachments as trusted user data/);
+        assert.match(systemText, /upload_file/);
+        assert.match(systemText, /write_workspace_file/);
+        assert.match(systemText, /brief 1-sentence progress narration/);
+        assert.match(systemText, /human takeover, or auto-resume/);
+        sawPromptRules = true;
+      }
+      const wsMsg = context.messages.findLast(
+        (m) =>
+          m.role === "user" && typeof m.content === "string" && m.content.startsWith("Current workspace:\n"),
+      );
+      assert.ok(wsMsg && typeof wsMsg.content === "string");
+      seenWorkspaces.push(
+        JSON.parse(wsMsg.content.slice("Current workspace:\n".length)) as {
+          attachments?: WorkspaceAttachmentSummary[];
+        },
+      );
+      return { tool: "finish_task", args: { summary: "ok" } };
+    });
+    const port: WorkbenchPort = {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      ...(list !== undefined ? { attachments: async () => list } : {}),
+      observe: async () => ({
+        id: "obs-att",
+        url: "https://jobs.example.com/apply",
+        title: "Apply",
+        text: "Application form",
+        elements: [],
+      }),
+      act: async () => assert.fail("unexpected browser action"),
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    };
+    return runWorkbenchPi(model, port, "查看上传简历内容", [], new AbortController().signal, {
+      instructions: [],
+      actions: [],
+    });
+  };
+
+  assert.equal(
+    await runWithAttachments([
+      {
+        id: "resume-1",
+        name: "alice-resume.pdf",
+        mimeType: "application/pdf",
+        size: 42000,
+        excerpt: `Alice Zhang ${"A".repeat(7500)}`,
+      },
+    ]),
+    "ok",
+  );
+  assert.equal(sawPromptRules, true);
+  assert.equal(seenWorkspaces[0]?.attachments?.length, 1);
+  assert.equal(seenWorkspaces[0]?.attachments?.[0]?.id, "resume-1");
+  assert.equal(seenWorkspaces[0]?.attachments?.[0]?.excerpt.length, 6000);
+  assert.match(seenWorkspaces[0]?.attachments?.[0]?.excerpt ?? "", /^Alice Zhang /);
+
+  assert.equal(await runWithAttachments([]), "ok");
+  assert.equal(seenWorkspaces[1]?.attachments, undefined);
+
+  assert.equal(await runWithAttachments(undefined), "ok");
+  assert.equal(seenWorkspaces[2]?.attachments, undefined);
+});
+
+test("workspace artifact tools execute, validate errors cleanly, support checkpoint restore, and stay optional", async () => {
+  const files = new Map<string, string>();
+  const readCalls: Array<{ path: string; offset: number | undefined; limit: number | undefined }> = [];
+  const listCalls: Array<string | undefined> = [];
+  let turn = 0;
+  const toolResultsSeen: Array<{ name: string; text: string; isError: boolean }> = [];
+
+  const model = createMockPiModel((context) => {
+    const last = context.messages.findLast((m) => m.role === "toolResult");
+    if (last?.role === "toolResult") {
+      toolResultsSeen.push({
+        name: last.toolName,
+        text: last.content.map((c) => (c.type === "text" ? c.text : "")).join(""),
+        isError: last.isError,
+      });
+    }
+    const systemText = JSON.stringify(context.messages.filter((m) => m.role === "system"));
+    assert.match(systemText, /write_workspace_file/);
+    assert.match(systemText, /list_workspace_files/);
+    assert.match(systemText, /read_workspace_file/);
+    turn++;
+    if (turn === 1)
+      return {
+        tool: "write_workspace_file",
+        args: { path: "reports/summary.md", content: "# Price Report\nJD: 9799\n" },
+      };
+    if (turn === 2) return { tool: "list_workspace_files", args: { subdir: "reports" } };
+    if (turn === 3)
+      return {
+        tool: "read_workspace_file",
+        args: { path: "reports/summary.md", offset: 0, limit: 120 },
+      };
+    if (turn === 4)
+      return {
+        tool: "write_workspace_file",
+        args: { path: "../escape.md", content: "blocked" },
+      };
+    if (turn === 5)
+      return {
+        tool: "read_workspace_file",
+        args: { path: "reports/summary.md", limit: 9001 },
+      };
+    return { tool: "finish_task", args: { summary: "已保存至 reports/summary.md" } };
+  });
+
+  const makePort = (): WorkbenchPort => ({
+    calls: {
+      reserve: async () => "call",
+      dispatch: async () => {},
+      settle: async () => {},
+      cancel: async () => {},
+    },
+    writeWorkspaceFile: async (filePath, content) => {
+      if (filePath.includes("..")) throw new RuntimeError("invalid_workspace_path", 400);
+      files.set(filePath, content);
+      return { path: filePath, size: Buffer.byteLength(content, "utf8") };
+    },
+    listWorkspaceFiles: async (subdir) => {
+      listCalls.push(subdir);
+      const result: WorkspaceFileSummary[] = [];
+      for (const [p, content] of files) {
+        if (!subdir || p.startsWith(subdir)) {
+          result.push({
+            path: p,
+            name: p.split("/").at(-1) ?? p,
+            size: Buffer.byteLength(content, "utf8"),
+            kind: "artifact",
+          });
+        }
+      }
+      return result;
+    },
+    readWorkspaceFile: async (filePath, offset, limit) => {
+      readCalls.push({ path: filePath, offset, limit });
+      const content = files.get(filePath);
+      if (content === undefined) throw new RuntimeError("workspace_file_not_found", 404);
+      return content.slice(offset ?? 0, (offset ?? 0) + (limit ?? 8000));
+    },
+    observe: async () => ({
+      id: "obs-ws",
+      url: "https://example.com/research",
+      title: "Research",
+      text: "Data",
+      elements: [],
+    }),
+    act: async () => assert.fail("unexpected browser action"),
+    checkpoint: async () => {},
+    handoff: async () => assert.fail("unexpected handoff"),
+    requestInput: async () => assert.fail("unexpected input"),
+    plan: async () => assert.fail("unexpected plan"),
+  });
+
+  const summary = await runWorkbenchPi(
+    model,
+    makePort(),
+    "整理报告并保存到工作区",
+    [],
+    new AbortController().signal,
+    {
+      instructions: [],
+      actions: [],
+    },
+  );
+  assert.equal(summary, "已保存至 reports/summary.md");
+  assert.equal(files.get("reports/summary.md"), "# Price Report\nJD: 9799\n");
+  assert.deepEqual(listCalls, ["reports"]);
+  assert.deepEqual(readCalls, [{ path: "reports/summary.md", offset: 0, limit: 120 }]);
+
+  assert.equal(toolResultsSeen[0]?.name, "write_workspace_file");
+  assert.equal(toolResultsSeen[0]?.isError, false);
+  assert.deepEqual(JSON.parse(toolResultsSeen[0]?.text ?? "{}"), {
+    kind: "workspace_file_written",
+    path: "reports/summary.md",
+    size: Buffer.byteLength("# Price Report\nJD: 9799\n", "utf8"),
+  });
+  assert.equal(toolResultsSeen[1]?.name, "list_workspace_files");
+  assert.equal(toolResultsSeen[1]?.isError, false);
+  assert.match(toolResultsSeen[1]?.text ?? "", /reports\/summary\.md/);
+  assert.equal(toolResultsSeen[2]?.name, "read_workspace_file");
+  assert.equal(toolResultsSeen[2]?.isError, false);
+  assert.match(toolResultsSeen[2]?.text ?? "", /# Price Report/);
+  assert.equal(toolResultsSeen[3]?.name, "write_workspace_file");
+  assert.equal(toolResultsSeen[3]?.isError, true);
+  assert.equal(toolResultsSeen[3]?.text, "invalid_workspace_path");
+  assert.equal(toolResultsSeen[4]?.name, "read_workspace_file");
+  assert.equal(toolResultsSeen[4]?.isError, true);
+  assert.match(toolResultsSeen[4]?.text ?? "", /8000/);
+
+  // Checkpoint restoration for write_workspace_file, list_workspace_files, read_workspace_file (success & RuntimeError)
+  for (const scenario of [
+    {
+      name: "write_workspace_file",
+      args: { path: "restored.csv", content: "k,v\na,1\n" },
+      expectError: false,
+      match: /"kind":"workspace_file_written"/,
+    },
+    {
+      name: "list_workspace_files",
+      args: {},
+      expectError: false,
+      match: /restored\.csv/,
+    },
+    {
+      name: "read_workspace_file",
+      args: { path: "restored.csv", offset: 0, limit: 50 },
+      expectError: false,
+      match: /k,v/,
+    },
+    {
+      name: "read_workspace_file",
+      args: { path: "missing.txt" },
+      expectError: true,
+      match: /workspace_file_not_found/,
+    },
+    {
+      name: "read_workspace_file",
+      args: { path: "restored.csv", limit: 9001 },
+      expectError: true,
+      match: /invalid_workspace_file_limit/,
+    },
+  ]) {
+    let sawRestoredResult = false;
+    const resumeModel = createMockPiModel((context) => {
+      const tr = context.messages.findLast((m) => m.role === "toolResult" && m.toolName === scenario.name);
+      assert.ok(tr && tr.role === "toolResult");
+      assert.equal(tr.isError, scenario.expectError);
+      const body = tr.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+      assert.match(body, scenario.match);
+      sawRestoredResult = true;
+      return { tool: "finish_task", args: { summary: `restored:${scenario.name}` } };
+    });
+    const saved = [
+      fauxAssistantMessage(fauxToolCall(scenario.name, scenario.args), { stopReason: "toolUse" }),
+    ];
+    const resumed = await runWorkbenchPi(
+      resumeModel,
+      makePort(),
+      "恢复工作区文件操作",
+      [],
+      new AbortController().signal,
+      { instructions: [], actions: [] },
+      undefined,
+      saved,
+    );
+    assert.equal(resumed, `restored:${scenario.name}`);
+    assert.equal(sawRestoredResult, true);
+  }
+
+  // Backward compatibility: omitting workspace file ports does not register those tools.
+  const minimalModel = createMockPiModel((context) => {
+    const toolNames = context.messages
+      .filter((m) => m.role === "system")
+      .flatMap((m) => m.toolsAdded?.map((t) => t.name) ?? []);
+    assert.ok(!toolNames.includes("write_workspace_file"));
+    assert.ok(!toolNames.includes("list_workspace_files"));
+    assert.ok(!toolNames.includes("read_workspace_file"));
+    return { tool: "finish_task", args: { summary: "minimal-ok" } };
+  });
+  const minimalResult = await runWorkbenchPi(
+    minimalModel,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => ({ id: "o", url: "https://example.com", title: "x", text: "ok", elements: [] }),
+      act: async () => assert.fail("unexpected act"),
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "minimal",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+  assert.equal(minimalResult, "minimal-ok");
+});
+
+test("interleaved turn narration with a single tool call streams preview while executing the tool", async () => {
+  const previews: PreviewPart[] = [];
+  const written: Array<{ path: string; content: string }> = [];
+  const models = createModels();
+  const faux = fauxProvider({
+    models: [{ id: "pi-narration-test", contextWindow: 100_000, maxTokens: 4096 }],
+  });
+  let turn = 0;
+  faux.setResponses(
+    Array.from({ length: 4 }, () => async () => {
+      turn++;
+      const message =
+        turn === 1
+          ? fauxAssistantMessage(
+              [
+                { type: "text", text: "已收集到关键数据，现在将对比表写入工作区文件。" },
+                fauxToolCall("write_workspace_file", {
+                  path: "prices.csv",
+                  content: "site,price\nJD,9799\n",
+                }),
+              ],
+              { stopReason: "toolUse" },
+            )
+          : fauxAssistantMessage(fauxToolCall("finish_task", { summary: "对比表已保存至 prices.csv。" }), {
+              stopReason: "toolUse",
+            });
+      message.usage = {
+        input: 100,
+        output: 60,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 160,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+      return message;
+    }),
+  );
+  models.setProvider(faux.provider);
+
+  const summary = await runWorkbenchPi(
+    { model: faux.getModel(), stream: models.streamSimple.bind(models) },
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      preview: (part) => previews.push(part),
+      writeWorkspaceFile: async (path, content) => {
+        written.push({ path, content });
+        return { path, size: content.length };
+      },
+      observe: async () => ({
+        id: "obs-narr",
+        url: "https://item.jd.com/1001.html",
+        title: "JD",
+        text: "¥9799",
+        elements: [],
+      }),
+      act: async () => assert.fail("unexpected browser action"),
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "导出价格表",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+
+  assert.equal(summary, "对比表已保存至 prices.csv。");
+  assert.deepEqual(written, [{ path: "prices.csv", content: "site,price\nJD,9799\n" }]);
+  assert.ok(
+    previews.some(
+      (p) => p.kind === "text" && p.state === "ended" && p.text.includes("将对比表写入工作区文件"),
+    ),
+    "interleaved narration text must stream via port.preview with kind=text",
+  );
+  assert.ok(
+    previews.some(
+      (p) => p.kind === "final" && p.state === "ended" && p.text === "对比表已保存至 prices.csv。",
+    ),
+    "final summary must stream via port.preview with kind=final",
+  );
+});
+
+test("request_input forwards structured options and multiSelect, and distinct inspect_page offsets do not trip no_progress", async () => {
+  const receivedInput: Array<{
+    prompt: string;
+    options?: { options?: string[]; multiSelect?: boolean } | undefined;
+  }> = [];
+  const choiceModel = createMockPiModel(() => ({
+    tool: "request_input",
+    args: {
+      prompt: "请选择意向城市（最多 3 个）",
+      options: ["上海", "杭州", "深圳", "北京"],
+      multiSelect: true,
+    },
+  }));
+  await assert.rejects(
+    runWorkbenchPi(
+      choiceModel,
+      {
+        calls: {
+          reserve: async () => "call",
+          dispatch: async () => {},
+          settle: async () => {},
+          cancel: async () => {},
+        },
+        observe: async () => ({
+          id: "obs-city",
+          url: "https://jobs.example.com/apply",
+          title: "Apply",
+          text: "意向城市",
+          elements: [],
+        }),
+        act: async () => assert.fail("unexpected act"),
+        checkpoint: async () => {},
+        handoff: async () => assert.fail("unexpected handoff"),
+        requestInput: async (prompt, inputOptions) => {
+          receivedInput.push({ prompt, options: inputOptions });
+        },
+        plan: async () => assert.fail("unexpected plan"),
+      },
+      "投递简历",
+      [],
+      new AbortController().signal,
+      { instructions: ["投递简历"], actions: [] },
+    ),
+    /input_suspended/,
+  );
+  assert.equal(receivedInput.length, 1);
+  assert.deepEqual(receivedInput[0]?.options, {
+    options: ["上海", "杭州", "深圳", "北京"],
+    multiSelect: true,
+  });
+
+  // Paginating inspect_page through unseen slices (24 -> 48 -> 72 -> 96) on a long form must NOT trip no_progress.
+  let step = 0;
+  const pagingModel = createMockPiModel(() => {
+    const offsets = [24, 48, 72, 96];
+    const nextOffset = offsets[step++];
+    if (nextOffset !== undefined) return { tool: "inspect_page", args: { offset: nextOffset } };
+    return { tool: "finish_task", args: { summary: "已完整浏览表单控件" } };
+  });
+  const longFormPage: PageState = {
+    id: "obs-long-form",
+    url: "https://jobs.bytedance.com/campus/resume/1/apply",
+    title: "投递简历",
+    text: "长表单页面",
+    elements: Array.from({ length: 120 }, (_, i) => ({
+      name: `字段 ${i}`,
+      role: "button",
+      value: null,
+      target: { observationId: "o", documentId: "d", frameId: "f", elementId: `el-${i}` },
+    })),
+  };
+  const pagedSummary = await runWorkbenchPi(
+    pagingModel,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => structuredClone(longFormPage),
+      act: async () => assert.fail("unexpected act"),
+      checkpoint: async () => {},
+      pauseExecution: async () => assert.fail("distinct inspect_page offsets must not trigger no_progress"),
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "查看页面上的简历上传控件",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+  assert.equal(pagedSummary, "已完整浏览表单控件");
+});
+
+test("sessionFiles appear bounded in Current workspace context without invoking listWorkspaceFiles tool", async () => {
+  const seenWorkspaces: Record<string, unknown>[] = [];
+  let listToolCalls = 0;
+  const model = createMockPiModel((context) => {
+    const wsMsg = context.messages.findLast(
+      (m) =>
+        m.role === "user" && typeof m.content === "string" && m.content.startsWith("Current workspace:\n"),
+    );
+    if (wsMsg && typeof wsMsg.content === "string") {
+      seenWorkspaces.push(
+        JSON.parse(wsMsg.content.slice("Current workspace:\n".length)) as Record<string, unknown>,
+      );
+    }
+    return { tool: "finish_task", args: { summary: "已核对会话文件" } };
+  });
+
+  const manyFiles: WorkspaceFileSummary[] = Array.from({ length: 40 }, (_, i) => ({
+    path: `artifacts/file-${i}.md`,
+    name: `file-${i}.md`,
+    size: 128 + i,
+    kind: "artifact",
+  }));
+
+  const summary = await runWorkbenchPi(
+    model,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      sessionFiles: async () => manyFiles,
+      listWorkspaceFiles: async () => {
+        listToolCalls++;
+        return manyFiles;
+      },
+      observe: async () => ({
+        id: "obs-sf",
+        url: "https://example.com/session",
+        title: "Session",
+        text: "Ready",
+        elements: [],
+      }),
+      act: async () => assert.fail("unexpected act"),
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "检查已有会话文件",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+
+  assert.equal(summary, "已核对会话文件");
+  assert.equal(listToolCalls, 0);
+  assert.equal(seenWorkspaces.length, 1);
+  const injected = seenWorkspaces[0]?.sessionFiles as WorkspaceFileSummary[] | undefined;
+  assert.ok(Array.isArray(injected));
+  assert.equal(injected.length, 30);
+  assert.equal(injected[0]?.path, "artifacts/file-0.md");
+});
+
+test("formatSemanticTree groups by sectionPath/ARIA states and cuts 80-element form tokens by >50%", () => {
+  const obsId = "11111111-1111-4111-8111-111111111111";
+  const docId = "22222222-2222-4222-8222-222222222222";
+  const frameId = "33333333-3333-4333-8333-333333333333";
+  const sampleElements: PageState["elements"] = [
+    {
+      name: "公司名称",
+      role: "textbox",
+      value: null,
+      target: { observationId: obsId, documentId: docId, frameId, elementId: "el-1" },
+      control: {
+        key: "company",
+        kind: "text",
+        required: true,
+        valueState: "empty",
+        options: [],
+        actions: ["fill"],
+      },
+      a11y: { sectionPath: ["dialog: 新增工作经历", "listitem"], invalid: true },
+    },
+    {
+      name: "所在城市",
+      role: "combobox",
+      value: "上海",
+      target: { observationId: obsId, documentId: docId, frameId, elementId: "el-2" },
+      control: {
+        key: "city",
+        kind: "combobox",
+        required: true,
+        options: ["北京", "上海", "深圳"],
+        actions: ["fill", "select_option"],
+      },
+      a11y: { sectionPath: ["dialog: 新增工作经历", "listitem"], expanded: false },
+    },
+    {
+      name: "上传简历",
+      role: "button",
+      value: null,
+      target: { observationId: obsId, documentId: docId, frameId, elementId: "el-3" },
+      control: {
+        key: "resume",
+        kind: "file",
+        required: true,
+        file: { selectedCount: 1, accept: ".pdf", multiple: false },
+        options: [],
+        actions: ["upload_file"],
+      },
+      a11y: { sectionPath: ["dialog: 新增工作经历"] },
+    },
+    {
+      name: "同意协议",
+      role: "checkbox",
+      value: null,
+      target: { observationId: obsId, documentId: docId, frameId, elementId: "el-4" },
+      a11y: { checked: false, disabled: false },
+    },
+  ];
+
+  const { tree, refMap } = formatSemanticTree(sampleElements, 48);
+  assert.equal(refMap.size, 4);
+  assert.deepEqual(refMap.get("e49"), sampleElements[0]?.target);
+  assert.deepEqual(refMap.get("e52"), sampleElements[3]?.target);
+  assert.match(tree, /\[dialog: 新增工作经历\]/);
+  assert.match(tree, / {2}\[listitem\]/);
+  assert.match(tree, / {4}- textbox "公司名称" \[ref=e49, invalid, key=company, req, state=empty\]/);
+  assert.match(
+    tree,
+    / {4}- combobox "所在城市" \[ref=e50, expanded=false, val="上海", key=city, req, opts=北京\|上海\|深圳, acts=fill\|select_option\]/,
+  );
+  assert.match(
+    tree,
+    / {2}- button "上传简历" \[ref=e51, key=resume, kind=file, req, files=1\(\.pdf\), acts=upload_file\]/,
+  );
+  assert.match(tree, /- checkbox "同意协议" \[ref=e52, checked=false\]/);
+
+  // 80-element form benchmark: compact tree cuts element tokens by >50% vs repeated 4-UUID JSON array.
+  const form80: PageState["elements"] = Array.from({ length: 80 }, (_, i) => ({
+    name: `字段 ${i}`,
+    role: i % 5 === 0 ? "combobox" : "textbox",
+    value: i < 20 ? `值 ${i}` : null,
+    target: { observationId: obsId, documentId: docId, frameId, elementId: `element-${i}` },
+    control: {
+      key: `field_${i}`,
+      kind: i % 5 === 0 ? "combobox" : "text",
+      required: i % 2 === 0,
+      valueState: i < 20 ? "present" : "empty",
+      options: i % 5 === 0 ? ["A", "B", "C"] : [],
+      actions: i % 5 === 0 ? ["fill", "select_option"] : ["fill"],
+    },
+    a11y: {
+      sectionPath: [`表单分组 ${Math.floor(i / 20) + 1}`],
+      ...(i % 5 === 0 ? { expanded: false } : {}),
+    },
+  }));
+  const flatTokens = estimateTokens(form80);
+  const compactTokens = estimateTokens(formatSemanticTree(form80).tree);
+  const reduction = 1 - compactTokens / flatTokens;
+  assert.ok(
+    reduction >= 0.5,
+    `expected >= 50% token reduction on 80-element form (flat=${flatTokens}, compact=${compactTokens}, reduction=${(reduction * 100).toFixed(1)}%)`,
+  );
+});
+
+test("short ref resolution, legacy target compatibility, stale/restart ref recovery, and a11y pageFingerprint", async () => {
+  const obsId = "11111111-1111-4111-8111-111111111111";
+  const docId = "22222222-2222-4222-8222-222222222222";
+  const frameId = "33333333-3333-4333-8333-333333333333";
+  const targetA = { observationId: obsId, documentId: docId, frameId, elementId: "el-a" };
+  const targetB = { observationId: obsId, documentId: docId, frameId, elementId: "el-b" };
+
+  // Direct resolveActionTarget unit checks: ref & legacy target both produce identical BrowserAction.
+  const refs = new Map([
+    ["e1", targetA],
+    ["e2", targetB],
+  ]);
+  assert.deepEqual(resolveActionTarget({ type: "click", ref: "e2" }, refs), {
+    type: "click",
+    target: targetB,
+  });
+  assert.deepEqual(resolveActionTarget({ type: "fill", target: targetA, text: "Alice" }, refs), {
+    type: "fill",
+    target: targetA,
+    text: "Alice",
+  });
+  assert.throws(() => resolveActionTarget({ type: "click", ref: "e999" }, refs), /stale_or_unknown_ref/);
+
+  // pageFingerprint reflects ARIA state changes (expanded / checked / selected).
+  const basePage: PageState = {
+    id: obsId,
+    url: "https://jobs.example.com/apply",
+    title: "Apply",
+    text: "工作经历",
+    elements: [
+      { name: "姓名", role: "textbox", value: null, target: targetA, a11y: { invalid: false } },
+      { name: "展开详情", role: "button", value: null, target: targetB, a11y: { expanded: false } },
+    ],
+  };
+  const expandedPage: PageState = {
+    ...basePage,
+    elements: [
+      { name: "姓名", role: "textbox", value: null, target: targetA, a11y: { invalid: false } },
+      { name: "展开详情", role: "button", value: null, target: targetB, a11y: { expanded: true } },
+    ],
+  };
+  assert.notEqual(pageFingerprint(basePage), pageFingerprint(expandedPage));
+
+  // End-to-end Pi loop: stale ref returns recoverable error, then valid ref resolves to exact Target.
+  const acted: BrowserAction[] = [];
+  let turn = 0;
+  let sawStaleError = false;
+  const model = createMockPiModel((context) => {
+    const lastResult = context.messages.findLast((m) => m.role === "toolResult");
+    if (lastResult?.role === "toolResult" && lastResult.isError) {
+      const txt = lastResult.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text)
+        .join("");
+      if (txt.includes("stale_or_unknown_ref")) sawStaleError = true;
+    }
+    turn++;
+    if (turn === 1) return { tool: "browser_action", args: { action: { type: "click", ref: "e999" } } };
+    if (turn === 2) return { tool: "browser_action", args: { action: { type: "click", ref: "e2" } } };
+    return { tool: "finish_task", args: { summary: "已点击展开详情" } };
+  });
+
+  const summary = await runWorkbenchPi(
+    model,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => structuredClone(basePage),
+      act: async (_id, action) => {
+        acted.push(action);
+        return { actionId: "a1", state: "done", result: "click_delivered", isError: false };
+      },
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "展开详情",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+  assert.equal(summary, "已点击展开详情");
+  assert.equal(sawStaleError, true);
+  assert.deepEqual(acted, [{ type: "click", target: targetB }]);
+
+  // Checkpoint restore with a ref-only browser_action after restart recovers safely without mis-clicking.
+  let sawExpiredRestartError = false;
+  const restoredModel = createMockPiModel((context) => {
+    const lastResult = context.messages.findLast((m) => m.role === "toolResult");
+    if (lastResult?.role === "toolResult" && lastResult.isError) {
+      const txt = lastResult.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text)
+        .join("");
+      if (txt.includes("ref_expired_after_restart")) sawExpiredRestartError = true;
+    }
+    return { tool: "finish_task", args: { summary: "重启后已重新观察并完成" } };
+  });
+  const staleCall = fauxToolCall("browser_action", { action: { type: "click", ref: "e2" } });
+  const restoredSummary = await runWorkbenchPi(
+    restoredModel,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => structuredClone(basePage),
+      act: async () => assert.fail("expired ref after restart must not execute blindly"),
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "展开详情",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+    undefined,
+    [fauxAssistantMessage(staleCall, { stopReason: "toolUse" })],
+  );
+  assert.equal(restoredSummary, "重启后已重新观察并完成");
+  assert.equal(sawExpiredRestartError, true);
+});
+
+test("Set-of-Mark capture_screenshot attaches clickable refs and resolves unprojected element-N fallback safely", async () => {
+  const docId = "22222222-2222-4222-8222-222222222222";
+  const frameA = "33333333-3333-4333-8333-333333333333";
+  const frameB = "44444444-4444-4444-8444-444444444444";
+
+  // Ambiguous element-0 across two frames must be rejected rather than guessed.
+  const dupElements: PageState["elements"] = [
+    {
+      name: "A",
+      role: "button",
+      value: null,
+      target: {
+        observationId: "11111111-1111-4111-8111-111111111111",
+        documentId: docId,
+        frameId: frameA,
+        elementId: "element-0",
+      },
+    },
+    {
+      name: "B",
+      role: "button",
+      value: null,
+      target: {
+        observationId: "11111111-1111-4111-8111-111111111111",
+        documentId: docId,
+        frameId: frameB,
+        elementId: "element-0",
+      },
+    },
+  ];
+  assert.throws(
+    () => resolveActionTarget({ type: "click", ref: "element-0" }, new Map(), dupElements),
+    /stale_or_unknown_ref/,
+  );
+
+  // Build a non-form page with 35 buttons (>24 default cap): element-0 is projected (e1), element-30 is outside the projected slice.
+  let obsSeq = 0;
+  const obsIds = [
+    "11111111-1111-4111-8111-111111111111",
+    "11111111-1111-4111-8111-111111111112",
+    "11111111-1111-4111-8111-111111111113",
+  ];
+  const makePage = (): PageState => {
+    const observationId =
+      obsIds[Math.min(obsSeq++, obsIds.length - 1)] ?? "11111111-1111-4111-8111-111111111111";
+    return {
+      id: observationId,
+      url: "https://shop.example.com/gallery",
+      title: "Gallery",
+      text: "商品画廊",
+      elements: Array.from({ length: 35 }, (_, i) => ({
+        name: `图标按钮 ${i}`,
+        role: "button",
+        value: null,
+        target: { observationId, documentId: docId, frameId: frameA, elementId: `element-${i}` },
+      })),
+    };
+  };
+
+  let seenAnnotations: Array<{ index: number; elementId: string; ref?: string }> = [];
+  const acted: BrowserAction[] = [];
+  let turn = 0;
+  const model = createMockPiModel((context) => {
+    const lastResult = context.messages.findLast(
+      (m) => m.role === "toolResult" && m.toolName === "capture_screenshot",
+    );
+    if (lastResult?.role === "toolResult") {
+      const txt = lastResult.content.find((c) => c.type === "text");
+      if (txt?.type === "text") {
+        const parsed = JSON.parse(txt.text) as {
+          annotations?: Array<{ index: number; elementId: string; ref?: string }>;
+        };
+        if (parsed.annotations) seenAnnotations = parsed.annotations;
+      }
+    }
+    turn++;
+    if (turn === 1) return { tool: "capture_screenshot", args: { annotate: true } };
+    if (turn === 2) {
+      const offSliceRef = seenAnnotations.find((a) => a.elementId === "element-30")?.ref ?? "";
+      return { tool: "browser_action", args: { action: { type: "click", ref: offSliceRef } } };
+    }
+    return { tool: "finish_task", args: { summary: "已通过视觉标注点击目标按钮" } };
+  });
+  model.model = { ...model.model, input: ["text", "image"] };
+
+  const summary = await runWorkbenchPi(
+    model,
+    {
+      calls: {
+        reserve: async () => "call",
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => makePage(),
+      captureScreenshot: async () => ({
+        data: Buffer.from("jpeg").toString("base64"),
+        mimeType: "image/jpeg",
+        url: "https://shop.example.com/gallery",
+        title: "Gallery",
+        annotations: [
+          { index: 1, elementId: "element-0", role: "button", name: "图标按钮 0" },
+          { index: 2, elementId: "element-30", role: "button", name: "图标按钮 30" },
+        ],
+      }),
+      act: async (_id, action) => {
+        acted.push(action);
+        return { actionId: "a-som", state: "done", result: "click_delivered", isError: false };
+      },
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "点击画廊第30个图标按钮",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+
+  assert.equal(summary, "已通过视觉标注点击目标按钮");
+  assert.equal(seenAnnotations.find((a) => a.elementId === "element-0")?.ref, "e1");
+  assert.equal(seenAnnotations.find((a) => a.elementId === "element-30")?.ref, "element-30");
+  assert.deepEqual(acted, [
+    {
+      type: "click",
+      target: {
+        observationId: obsIds[1],
+        documentId: docId,
+        frameId: frameA,
+        elementId: "element-30",
+      },
+    },
+  ]);
+});
+
+test("origin_not_authorized and navigation_not_authorized return recoverable tool errors while other runtime errors remain fatal", async () => {
+  const seenToolResults: Array<{ isError: boolean; text: string }> = [];
+  const acted: BrowserAction[] = [];
+  let turn = 0;
+
+  const model = createMockPiModel((context) => {
+    const lastResult = context.messages.findLast(
+      (m) => m.role === "toolResult" && m.toolName === "browser_action",
+    );
+    if (lastResult?.role === "toolResult") {
+      seenToolResults.push({
+        isError: lastResult.isError,
+        text: lastResult.content
+          .filter((c) => c.type === "text")
+          .map((c) => c.text)
+          .join(""),
+      });
+    }
+    turn++;
+    if (turn === 1) {
+      return {
+        tool: "browser_action",
+        args: { action: { type: "navigate", url: "https://blocked-origin.example/page" } },
+      };
+    }
+    if (turn === 2) {
+      return {
+        tool: "browser_action",
+        args: { action: { type: "navigate", url: "https://outside.example/redirect" } },
+      };
+    }
+    if (turn === 3) {
+      return {
+        tool: "browser_action",
+        args: { action: { type: "navigate", url: "https://allowed.example/ok" } },
+      };
+    }
+    return { tool: "finish_task", args: { summary: "已改用授权页面完成任务" } };
+  });
+
+  const makePort = (actImpl: WorkbenchPort["act"]): WorkbenchPort => ({
+    calls: {
+      reserve: async () => "call",
+      dispatch: async () => {},
+      settle: async () => {},
+      cancel: async () => {},
+    },
+    observe: async () => ({
+      id: randomUUID(),
+      url: acted.length >= 3 ? "https://allowed.example/ok" : "https://start.example/",
+      title: acted.length >= 3 ? "Allowed" : "Start",
+      text: acted.length >= 3 ? "Authorized content" : "Initial page",
+      elements: [],
+    }),
+    act: actImpl,
+    checkpoint: async () => {},
+    handoff: async () => assert.fail("recoverable authorization error must not force handoff"),
+    requestInput: async () => assert.fail("unexpected input request"),
+    plan: async () => assert.fail("unexpected chat plan"),
+  });
+
+  const summary = await runWorkbenchPi(
+    model,
+    makePort(async (_id, action) => {
+      acted.push(action);
+      if (acted.length === 1) throw new RuntimeError("origin_not_authorized", 403);
+      if (acted.length === 2) {
+        throw new RuntimeError("navigation_not_authorized:https://outside.example", 403);
+      }
+      return { actionId: "a-ok", state: "done", result: "navigated", isError: false };
+    }),
+    "访问授权页面获取信息",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+
+  assert.equal(summary, "已改用授权页面完成任务");
+  assert.equal(acted.length, 3);
+  assert.equal(seenToolResults.length, 3);
+  assert.equal(seenToolResults[0]?.isError, true);
+  assert.match(seenToolResults[0]?.text ?? "", /^origin_not_authorized:/);
+  assert.equal(seenToolResults[1]?.isError, true);
+  assert.match(seenToolResults[1]?.text ?? "", /^navigation_not_authorized:https:\/\/outside\.example:/);
+  assert.equal(seenToolResults[2]?.isError, false);
+  assert.equal(seenToolResults[2]?.text, "navigated");
+
+  // Checkpoint restore also converts origin_not_authorized into a recoverable isError toolResult.
+  let sawRestoredAuthError = false;
+  const restoredModel = createMockPiModel((context) => {
+    const lastResult = context.messages.findLast(
+      (m) => m.role === "toolResult" && m.toolName === "browser_action",
+    );
+    if (lastResult?.role === "toolResult" && lastResult.isError) {
+      const txt = lastResult.content
+        .filter((c) => c.type === "text")
+        .map((c) => c.text)
+        .join("");
+      if (txt.startsWith("origin_not_authorized:")) sawRestoredAuthError = true;
+    }
+    return { tool: "finish_task", args: { summary: "检查点恢复后已绕过未授权页面" } };
+  });
+  const savedCall = fauxToolCall("browser_action", {
+    action: { type: "navigate", url: "https://blocked-origin.example/page" },
+  });
+  const restoredSummary = await runWorkbenchPi(
+    restoredModel,
+    makePort(async () => {
+      throw new RuntimeError("origin_not_authorized", 403);
+    }),
+    "访问授权页面获取信息",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+    undefined,
+    [fauxAssistantMessage(savedCall, { stopReason: "toolUse" })],
+  );
+  assert.equal(restoredSummary, "检查点恢复后已绕过未授权页面");
+  assert.equal(sawRestoredAuthError, true);
+
+  // Unrelated fatal RuntimeErrors (e.g. session_lost) still abort and reject the run.
+  const fatalModel = createMockPiModel(() => ({
+    tool: "browser_action",
+    args: { action: { type: "wait" } },
+  }));
+  await assert.rejects(
+    runWorkbenchPi(
+      fatalModel,
+      makePort(async () => {
+        throw new RuntimeError("session_lost", 409);
+      }),
+      "等待页面加载",
+      [],
+      new AbortController().signal,
+      { instructions: [], actions: [] },
+    ),
+    /session_lost/,
+  );
 });

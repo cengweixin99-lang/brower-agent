@@ -184,7 +184,7 @@ test("read recovery and durable completion require full distinct article coverag
     assert.equal(vitepress.isError, false, vitepress.result);
     assert.match(vitepress.result, /Shared Options/);
 
-    // When this conversation holds the active lease, a new queued conversation surfaces blockingConversation.
+    // Under multi-session concurrency (default maxConcurrentRuns=3), a second conversation is not blocked.
     const otherProfile = await runtime.createProfile(meta(), "other");
     const otherConv = await runtime.createConversation(meta(), otherProfile, "对话 2");
     await runtime.message(
@@ -194,8 +194,7 @@ test("read recovery and durable completion require full distinct article coverag
     );
     const otherView = await runtime.view(otherConv);
     assert.equal(otherView.conversation.title, "阅读简报");
-    assert.equal(otherView.blockingConversation?.id, conv);
-    assert.equal(otherView.blockingConversation?.state, "agent");
+    assert.equal(otherView.blockingConversation, null);
 
     // Rename works on non-archived conversations; archiving refuses while a run is active.
     await runtime.renameConversation(otherConv, meta(otherView.conversation.version), "自定义简报标题");

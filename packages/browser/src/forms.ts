@@ -19,7 +19,15 @@ export function controlDescriptor(node: Element): FormControl | null {
       options: [],
       actions: ["fill"],
     };
+  const isCustomCombobox =
+    node.getAttribute("role") === "combobox" &&
+    !(
+      node instanceof HTMLInputElement ||
+      node instanceof HTMLSelectElement ||
+      node instanceof HTMLTextAreaElement
+    );
   if (
+    !isCustomCombobox &&
     !(
       node instanceof HTMLInputElement ||
       node instanceof HTMLSelectElement ||
@@ -35,17 +43,49 @@ export function controlDescriptor(node: Element): FormControl | null {
         ? "combobox"
         : node instanceof HTMLTextAreaElement
           ? "textarea"
-          : node.type;
+          : node instanceof HTMLInputElement
+            ? node.type
+            : "combobox";
+  const inferFormItemLabel = (el: Element): string => {
+    const formItem = el.closest(
+      '[class*="form-item" i],[class*="formItem" i],[class*="form-field" i],[class*="field-item" i]',
+    );
+    if (!formItem || formItem.matches("form,body,html")) return "";
+    const labelEl = Array.from(
+      formItem.querySelectorAll('label,[class*="label" i],[class*="title" i],dt'),
+    ).find(
+      (candidate) =>
+        candidate.checkVisibility() &&
+        !candidate.contains(el) &&
+        !el.contains(candidate) &&
+        !candidate.matches('[class*="error" i],[class*="tip" i],[class*="placeholder" i]'),
+    );
+    if (!(labelEl instanceof HTMLElement)) return "";
+    // biome-ignore lint/performance/useDomNodeTextContent: Exclude hidden validation text.
+    const text = labelEl.innerText.replace(/\*/g, "").replace(/\s+/g, " ").trim();
+    return text.length <= 120 ? text : "";
+  };
+  const labelledBy = (node.getAttribute("aria-labelledby") ?? "")
+    .split(/\s+/)
+    .map((id) => document.getElementById(id)?.textContent?.replace(/\*/g, "").trim() ?? "")
+    .filter(Boolean)
+    .join(" ");
   const label =
-    Array.from(node.labels ?? [])
-      .map((l) => {
-        const copy = l.cloneNode(true);
-        if (!(copy instanceof Element)) return "";
-        for (const el of copy.querySelectorAll("input,select,textarea")) el.remove();
-        return copy.textContent?.trim() ?? "";
-      })
-      .join(" ") ||
+    (node instanceof HTMLInputElement ||
+    node instanceof HTMLSelectElement ||
+    node instanceof HTMLTextAreaElement
+      ? Array.from(node.labels ?? [])
+          .map((l) => {
+            const copy = l.cloneNode(true);
+            if (!(copy instanceof Element)) return "";
+            for (const el of copy.querySelectorAll("input,select,textarea")) el.remove();
+            return copy.textContent?.trim() ?? "";
+          })
+          .join(" ")
+      : "") ||
+    labelledBy ||
     node.getAttribute("aria-label") ||
+    (isCustomCombobox || node.closest('[role="combobox"]') ? inferFormItemLabel(node) : "") ||
     "";
   const section = node.closest("fieldset")?.querySelector("legend")?.textContent?.trim() ?? "";
   const path: string[] = [];
@@ -61,18 +101,54 @@ export function controlDescriptor(node: Element): FormControl | null {
   const list = document.getElementById(
     node.getAttribute("aria-controls") ?? node.getAttribute("aria-owns") ?? "",
   );
-  const options =
-    node instanceof HTMLSelectElement
-      ? Array.from(node.options)
-          .filter((o) => !o.disabled)
-          .map((o) => o.label)
-      : Array.from(list?.querySelectorAll('[role="option"]') ?? [])
-          .filter((o) => o.checkVisibility() && o.getAttribute("aria-disabled") !== "true")
-          .map((o) => o.textContent?.trim() ?? "");
+  const popupExpanded =
+    isCustomCombobox &&
+    (node.getAttribute("aria-expanded") === "true" ||
+      node.matches('[class*="open" i],[class*="focused" i],[class*="active" i]') ||
+      (document.activeElement !== null && node.contains(document.activeElement)));
+  const readVisibleOptions = (container: Element | null): string[] => {
+    if (!container?.checkVisibility()) return [];
+    const items = Array.from(container.querySelectorAll('[role="option"],li,[class*="option" i]')).filter(
+      (o) =>
+        o.checkVisibility() &&
+        o.getAttribute("aria-disabled") !== "true" &&
+        !o.matches('.disabled,.is-disabled,[class*="disabled" i],[class*="empty" i]') &&
+        !o.querySelector('[role="option"],li'),
+    );
+    return Array.from(
+      new Set(
+        items
+          .map((o) =>
+            // biome-ignore lint/performance/useDomNodeTextContent: Only visible option text.
+            (o instanceof HTMLElement ? o.innerText : (o.textContent ?? "")).replace(/\s+/g, " ").trim(),
+          )
+          .filter((t) => t.length > 0 && t.length <= 120),
+      ),
+    );
+  };
+  let options: string[];
+  if (node instanceof HTMLSelectElement) {
+    options = Array.from(node.options)
+      .filter((o) => !o.disabled)
+      .map((o) => o.label);
+  } else {
+    options = readVisibleOptions(list);
+    if (!options.length && popupExpanded) {
+      const popups = Array.from(
+        document.querySelectorAll(
+          '[role="listbox"],.ant-select-dropdown,.arco-select-popup,.el-select-dropdown,.ud__select-dropdown,[class*="select-dropdown" i],[class*="select-popup" i],[class*="select-popover" i],[class*="dropdown-menu" i]',
+        ),
+      ).filter((el) => el.checkVisibility());
+      for (const popup of popups) {
+        options.push(...readVisibleOptions(popup));
+      }
+      options = Array.from(new Set(options));
+    }
+  }
   const actions =
     kind === "file"
       ? []
-      : kind === "select"
+      : kind === "select" || isCustomCombobox
         ? ["select_option"]
         : ["radio", "checkbox"].includes(kind)
           ? ["set_checked"]
@@ -99,8 +175,36 @@ export function controlDescriptor(node: Element): FormControl | null {
     .getElementById(group?.getAttribute("aria-labelledby") ?? "")
     ?.textContent?.replace(/\*/g, "")
     .trim();
+  const isDisabled =
+    ("disabled" in node && Boolean(node.disabled)) ||
+    node.matches(":disabled,[aria-disabled='true']") ||
+    ("readOnly" in node && Boolean(node.readOnly));
+  const customSelectedText = (() => {
+    if (!isCustomCombobox) return "";
+    const tags = Array.from(
+      node.querySelectorAll(
+        '[class*="selection-item" i],[class*="select-view-value" i],[class*="single-value" i],[class*="singleValue" i],[class*="selected-text" i],[class*="tag-content" i],[class*="select-value" i],[class*="selected-value" i]',
+      ),
+    )
+      .filter((el) => el.checkVisibility() && !el.matches('[class*="placeholder" i]'))
+      .map((el) =>
+        // biome-ignore lint/performance/useDomNodeTextContent: Read visible selected value only.
+        (el instanceof HTMLElement ? el.innerText : (el.textContent ?? "")).replace(/\s+/g, " ").trim(),
+      )
+      .filter((t) => t.length > 0 && !/^(请选择|选择|select\b|please select|choose\b)/i.test(t));
+    if (tags.length) return Array.from(new Set(tags)).join(", ");
+    const copy = node.cloneNode(true);
+    if (!(copy instanceof Element)) return "";
+    for (const ignored of copy.querySelectorAll(
+      'input,textarea,select,svg,[aria-hidden="true"],[class*="placeholder" i]',
+    ))
+      ignored.remove();
+    const raw = (copy.textContent ?? "").replace(/\s+/g, " ").trim();
+    return raw && !/^(请选择|选择|select\b|please select|choose\b)/i.test(raw) ? raw : "";
+  })();
+  const resolvedLabel = groupLabel || (isCustomCombobox && label ? label : undefined);
   return {
-    ...(groupLabel ? { label: groupLabel } : {}),
+    ...(resolvedLabel ? { label: resolvedLabel } : {}),
     key: key.slice(0, 300),
     section:
       section ||
@@ -110,7 +214,7 @@ export function controlDescriptor(node: Element): FormControl | null {
         ?.textContent?.trim()
         .slice(0, 120) ||
       "",
-    readOnly: node.disabled || ("readOnly" in node && node.readOnly),
+    readOnly: isDisabled,
     valueState:
       node instanceof HTMLInputElement && ["password", "hidden"].includes(node.type)
         ? "redacted"
@@ -118,13 +222,25 @@ export function controlDescriptor(node: Element): FormControl | null {
           ? node.files?.length
             ? "present"
             : "empty"
-          : node.value
-            ? "present"
-            : "empty",
+          : isCustomCombobox
+            ? customSelectedText
+              ? "present"
+              : "empty"
+            : node instanceof HTMLInputElement ||
+                node instanceof HTMLSelectElement ||
+                node instanceof HTMLTextAreaElement
+              ? node.value
+                ? "present"
+                : "empty"
+              : "empty",
     validationError:
       node.getAttribute("aria-invalid") === "true"
         ? "aria-invalid"
-        : node.validity.valid
+        : !(
+              node instanceof HTMLInputElement ||
+              node instanceof HTMLSelectElement ||
+              node instanceof HTMLTextAreaElement
+            ) || node.validity.valid
           ? null
           : node.validationMessage.slice(0, 200),
     ...(node instanceof HTMLInputElement && node.type === "file"
@@ -138,9 +254,11 @@ export function controlDescriptor(node: Element): FormControl | null {
       : {}),
     kind,
     required:
-      node.required || node.getAttribute("aria-required") === "true" || node.classList.contains("required"),
+      ("required" in node && Boolean(node.required)) ||
+      node.getAttribute("aria-required") === "true" ||
+      node.classList.contains("required"),
     options: options.slice(0, 80),
-    actions: node.disabled || ("readOnly" in node && node.readOnly) ? [] : actions,
+    actions: isDisabled ? [] : actions,
   };
 }
 
@@ -217,6 +335,39 @@ export function controlValue(node: Element): { value: string | boolean; committe
     }
     return { value, committed: !!value && !node.value, valid };
   }
+  if (
+    node.getAttribute("role") === "combobox" &&
+    !(
+      node instanceof HTMLInputElement ||
+      node instanceof HTMLSelectElement ||
+      node instanceof HTMLTextAreaElement
+    )
+  ) {
+    const tags = Array.from(
+      node.querySelectorAll(
+        '[class*="selection-item" i],[class*="select-view-value" i],[class*="single-value" i],[class*="singleValue" i],[class*="selected-text" i],[class*="tag-content" i],[class*="select-value" i],[class*="selected-value" i]',
+      ),
+    )
+      .filter((el) => el.checkVisibility() && !el.matches('[class*="placeholder" i]'))
+      .map((el) =>
+        // biome-ignore lint/performance/useDomNodeTextContent: Read visible selected value only.
+        (el instanceof HTMLElement ? el.innerText : (el.textContent ?? "")).replace(/\s+/g, " ").trim(),
+      )
+      .filter((t) => t.length > 0 && !/^(请选择|选择|select\b|please select|choose\b)/i.test(t));
+    let value = tags.length ? Array.from(new Set(tags)).join(", ") : "";
+    if (!value) {
+      const copy = node.cloneNode(true);
+      if (copy instanceof Element) {
+        for (const ignored of copy.querySelectorAll(
+          'input,textarea,select,svg,[aria-hidden="true"],[class*="placeholder" i]',
+        ))
+          ignored.remove();
+        const raw = (copy.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (raw && !/^(请选择|选择|select\b|please select|choose\b)/i.test(raw)) value = raw;
+      }
+    }
+    return { value, committed: !!value, valid };
+  }
   if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement)
     return { value: node.value, committed: true, valid };
   return {
@@ -265,6 +416,9 @@ export class WrittenFields {
   clear() {
     for (const entry of this.entries.values()) void entry.node.dispose().catch(() => {});
     this.entries.clear();
+  }
+  has(key: string): boolean {
+    return this.entries.has(key);
   }
   async remember(key: string, node: ElementHandle<Element>, value: string | boolean) {
     const old = this.entries.get(key);

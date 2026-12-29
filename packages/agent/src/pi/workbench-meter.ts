@@ -54,7 +54,8 @@ function stripImagesForReservation(context: TranscriptContext): { value: unknown
 export function inputReservation(context: TranscriptContext): number {
   const collapsed = collapseSystemMessages(context);
   const { value, images } = stripImagesForReservation(collapsed);
-  return new TextEncoder().encode(JSON.stringify(value)).length + 2048 + images * IMAGE_RESERVATION_TOKENS;
+  const utf8Bytes = new TextEncoder().encode(JSON.stringify(value)).length;
+  return Math.ceil(utf8Bytes / 2.5) + 1024 + images * IMAGE_RESERVATION_TOKENS;
 }
 // Only terminal provider usage is measurable. SDK-generated zero placeholders
 // (notably timeout/error responses) are not evidence of a free request.
@@ -74,7 +75,7 @@ export function meteredStream(stream: StreamFn, calls: ModelCallPort, limits?: S
     const providerContext = collapseSystemMessages(context);
     // Conservative reservation, NOT a tokenizer or a reported usage value.
     // The serialized context already includes system text and the full tool schemas.
-    // Count all UTF-8 bytes, then add framing overhead (not another tool-schema allowance).
+    // Scale canonical UTF-8 bytes conservatively (bytes / 2.5) plus framing overhead.
     const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
     const contextBytes = bytes(providerContext);
     const inputTokens = inputReservation(context);

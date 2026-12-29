@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import type { DesktopBridge, DesktopCommand, DesktopState } from "../../desktop/src/protocol.ts";
+import {
+  type DesktopBounds,
+  type DesktopBridge,
+  type DesktopCommand,
+  type DesktopState,
+  HUMAN_TAKEOVER_AUTO_RESUME_IDLE_MS,
+  sameDesktopBounds,
+  shouldAutoResumeHumanTakeover,
+} from "../../desktop/src/protocol.ts";
 import { Icon, IconButton } from "./ui.tsx";
 
 declare global {
@@ -10,12 +18,11 @@ declare global {
 export function DesktopBrowser({
   runStatus,
   browserSession,
-  onTakeover,
   onResumeAgent,
-  canTakeover = false,
   canResumeAgent = false,
   controlBusy = false,
-  takeoverNotice = "",
+  autoResumeOnIdle = true,
+  isLoginHandoff = false,
 }: {
   runStatus?: "running" | "completed";
   browserSession?: { id: string; url: string | null; profileId?: string };
@@ -25,6 +32,8 @@ export function DesktopBrowser({
   canResumeAgent?: boolean;
   controlBusy?: boolean;
   takeoverNotice?: string;
+  autoResumeOnIdle?: boolean;
+  isLoginHandoff?: boolean;
 } = {}) {
   const bridge = window.desktopBrowser;
   const [state, setState] = useState<DesktopState | null>(null);
@@ -38,18 +47,93 @@ export function DesktopBrowser({
   const restoreUrl = browserSession?.url;
   const profileId = browserSession?.profileId;
   const idle = ["completed", "stopped", "failed"].includes(runStatus ?? "");
+  const restoreUrlRef = useRef<string | null>(restoreUrl ?? null);
+  restoreUrlRef.current = restoreUrl ?? null;
+  const onResumeAgentRef = useRef(onResumeAgent);
+  onResumeAgentRef.current = onResumeAgent;
+  const lastResumedInputAtRef = useRef<number | null>(null);
+  const resumedInTakeoverRef = useRef(false);
+  const lastBrowserIdRef = useRef<string | undefined>(browserId);
+  if (lastBrowserIdRef.current !== browserId) {
+    lastBrowserIdRef.current = browserId;
+    lastResumedInputAtRef.current = null;
+    resumedInTakeoverRef.current = false;
+  }
+  const humanControlled = Boolean(state?.humanControlled);
+  const lastUserInputAt = state?.lastUserInputAt ?? 0;
+  const hasResumeHandler = Boolean(onResumeAgent);
+  useEffect(() => {
+    if (!humanControlled) {
+      resumedInTakeoverRef.current = false;
+    }
+  }, [humanControlled]);
+  useEffect(() => {
+    if (
+      !autoResumeOnIdle ||
+      isLoginHandoff ||
+      !humanControlled ||
+      !canResumeAgent ||
+      !hasResumeHandler ||
+      controlBusy ||
+      resumedInTakeoverRef.current ||
+      lastUserInputAt <= 0
+    ) {
+      return;
+    }
+    if (lastResumedInputAtRef.current !== null && lastResumedInputAtRef.current >= lastUserInputAt) {
+      return;
+    }
+    let timer = 0;
+    const schedule = () => {
+      const remainingMs = HUMAN_TAKEOVER_AUTO_RESUME_IDLE_MS - (Date.now() - lastUserInputAt);
+      if (remainingMs > 0) {
+        timer = window.setTimeout(schedule, remainingMs + 10);
+        return;
+      }
+      if (
+        !shouldAutoResumeHumanTakeover({
+          autoResumeOnIdle,
+          isLoginHandoff,
+          humanControlled,
+          canResumeAgent,
+          controlBusy,
+          lastUserInputAt,
+          now: Date.now(),
+          lastResumedInputAt: lastResumedInputAtRef.current,
+          resumedInTakeover: resumedInTakeoverRef.current,
+        })
+      ) {
+        return;
+      }
+      lastResumedInputAtRef.current = lastUserInputAt;
+      resumedInTakeoverRef.current = true;
+      onResumeAgentRef.current?.();
+    };
+    schedule();
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    autoResumeOnIdle,
+    isLoginHandoff,
+    humanControlled,
+    canResumeAgent,
+    hasResumeHandler,
+    controlBusy,
+    lastUserInputAt,
+  ]);
   useEffect(() => {
     if (!bridge || !browserId || (!idle && !profileId)) return;
     void bridge
       .command({
         type: "focusSession",
         browserSessionId: browserId,
-        url: restoreUrl ?? null,
+        url: restoreUrlRef.current,
         ...(profileId ? { profileId } : {}),
       })
       .then(setState)
       .catch(() => setError("当前浏览器由另一轮任务使用，结束后可返回此对话。"));
-  }, [browserId, idle, restoreUrl, profileId]);
+  }, [browserId, idle, profileId]);
   useEffect(() => {
     setAddress(url);
   }, [url]);
@@ -79,31 +163,51 @@ export function DesktopBrowser({
   useEffect(() => {
     const element = viewport.current;
     if (!element || !bridge) return;
-    const update = () => {
+    let lastSent: DesktopBounds | null = null;
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
       const rect = element.getBoundingClientRect();
       const visible =
-        !document.querySelector("dialog[open]") && !document.hidden && rect.width > 0 && rect.height > 0;
-      bridge.bounds({ x: rect.x, y: rect.y, width: rect.width, height: rect.height, visible });
+        !document.querySelector('dialog[open], [data-browser-occlude="true"]') &&
+        !document.hidden &&
+        rect.width > 0 &&
+        rect.height > 0;
+      const next: DesktopBounds = {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        visible,
+      };
+      if (sameDesktopBounds(lastSent, next)) return;
+      lastSent = next;
+      bridge.bounds(next);
     };
-    const resize = new ResizeObserver(update);
+    const schedule = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(flush);
+    };
+    const resize = new ResizeObserver(flush);
     resize.observe(element);
-    const mutation = new MutationObserver(update);
+    const mutation = new MutationObserver(schedule);
     mutation.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["open", "class"],
+      attributeFilter: ["open", "class", "data-browser-occlude"],
     });
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    document.addEventListener("visibilitychange", update);
-    update();
+    window.addEventListener("resize", flush);
+    window.addEventListener("scroll", schedule, true);
+    document.addEventListener("visibilitychange", flush);
+    flush();
     return () => {
+      if (frame) window.cancelAnimationFrame(frame);
       resize.disconnect();
       mutation.disconnect();
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-      document.removeEventListener("visibilitychange", update);
+      window.removeEventListener("resize", flush);
+      window.removeEventListener("scroll", schedule, true);
+      document.removeEventListener("visibilitychange", flush);
       bridge.bounds({ x: 0, y: 0, width: 1, height: 1, visible: false });
     };
   }, []);
@@ -236,31 +340,17 @@ export function DesktopBrowser({
         >
           <span className="desktop-owner-text">
             {state.humanControlled
-              ? takeoverNotice ||
-                "你正在控制网页 · 完成后点击右侧继续或在左侧发消息交还给 Agent · 密码和验证码不要发到对话中"
+              ? isLoginHandoff
+                ? "请直接在右侧网页完成登录/验证 · 验证通过后将自动继续"
+                : "已检测到人工操作 · 完成后稍候片刻或发送消息，Agent 将自动恢复观察"
               : state.controlMode === "paused"
-                ? "已暂停自动操作 · 直接点击网页即可接管"
+                ? "已暂停自动操作 · 直接点击网页即可自动接管"
                 : state.controlMode === "quarantined"
                   ? "浏览器操作结果待核实 · 页面已保留，点击网页可查看现场"
                   : runStatus === "running"
-                    ? "Agent 正在操作此标签页 · 直接点击网页即可随时接管"
+                    ? "Agent 正在操作网页 · 直接点击网页即可自动接管"
                     : "Agent 未在执行 · 当前浏览器由任务保留"}
           </span>
-          {state.humanControlled && canResumeAgent && onResumeAgent && (
-            <button
-              type="button"
-              className="desktop-owner-btn desktop-owner-resume"
-              disabled={controlBusy}
-              onClick={onResumeAgent}
-            >
-              继续执行
-            </button>
-          )}
-          {!state.humanControlled && canTakeover && onTakeover && (
-            <button type="button" className="desktop-owner-btn" disabled={controlBusy} onClick={onTakeover}>
-              接管网页
-            </button>
-          )}
         </div>
       )}
       <div className="desktop-browser-viewport" ref={viewport}>

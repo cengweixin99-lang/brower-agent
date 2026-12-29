@@ -4,7 +4,7 @@ import type { RuntimeStore, Transaction } from "@pba/runtime";
 import { Pool, type PoolClient } from "pg";
 
 function traced<T>(event: string, work: () => Promise<T>): Promise<T> {
-  const query = /^db\.(get|list|put)\./.test(event);
+  const query = /^db\.(get|list|put|delete)\./.test(event);
   return context() && (!query || process.env.PBA_TRACE_DB_QUERIES === "true")
     ? span("persistence", event, {}, work)
     : work();
@@ -27,6 +27,7 @@ const tables = [
   "commands",
   "outbox",
   "events",
+  "scheduledTasks",
 ] as const;
 const references: Partial<Record<keyof Records, Record<string, keyof Records>>> = {
   sessions: { profileId: "profiles" },
@@ -109,6 +110,12 @@ class PgTransaction implements Transaction {
       );
     }
   }
+  async delete<K extends keyof Records>(table: K, id: string): Promise<boolean> {
+    const result = await traced(`db.delete.${table}`, () =>
+      this.client.query(`DELETE FROM ${table} WHERE workspace_id=$1 AND id=$2`, [this.workspace, id]),
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
 }
 export class WorkbenchStore implements RuntimeStore {
   readonly pool: Pool;
@@ -150,7 +157,7 @@ export class WorkbenchStore implements RuntimeStore {
           await client.query(
             "ALTER TABLE workbench_schema DROP CONSTRAINT workbench_schema_version_check; UPDATE workbench_schema SET version=2; ALTER TABLE workbench_schema ADD CHECK(version=2)",
           );
-        } else if (![2, 3, 4, 5, 6].includes(version.rows[0]?.version))
+        } else if (![2, 3, 4, 5, 6, 7].includes(version.rows[0]?.version))
           throw new Error("Unsupported workbench schema");
       } else {
         await client.query(`CREATE SCHEMA ${this.schema}`);
@@ -210,6 +217,14 @@ export class WorkbenchStore implements RuntimeStore {
         );
         await client.query(
           "ALTER TABLE workbench_schema DROP CONSTRAINT workbench_schema_version_check; UPDATE workbench_schema SET version=6; ALTER TABLE workbench_schema ADD CHECK(version=6)",
+        );
+      }
+      if ((await client.query("SELECT version FROM workbench_schema")).rows[0]?.version === 6) {
+        await client.query(
+          `CREATE TABLE IF NOT EXISTS scheduledTasks(workspace_id uuid NOT NULL,id uuid NOT NULL,ordinal bigserial UNIQUE,data jsonb NOT NULL,CHECK(data->>'id'=id::text AND data->>'workspaceId'=workspace_id::text),PRIMARY KEY(workspace_id,id))`,
+        );
+        await client.query(
+          "ALTER TABLE workbench_schema DROP CONSTRAINT workbench_schema_version_check; UPDATE workbench_schema SET version=7; ALTER TABLE workbench_schema ADD CHECK(version=7)",
         );
       }
     });

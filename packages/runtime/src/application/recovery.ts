@@ -275,4 +275,17 @@ export class Recovery {
       await tx.put("sessions", s);
     });
   }
+
+  activateTab(sessionId: string, epoch: number, instanceId: string, url: string, title: string) {
+    return this.runtime.tx(async (tx) => {
+      const s = await required(tx, "sessions", sessionId);
+      const lease = await required(tx, "leases", sessionId);
+      if (lease.epoch !== epoch || s.state !== "open") return false;
+      s.instanceId = instanceId;
+      s.url = url;
+      s.title = title;
+      await tx.put("sessions", s);
+      return true;
+    });
+  }
 }

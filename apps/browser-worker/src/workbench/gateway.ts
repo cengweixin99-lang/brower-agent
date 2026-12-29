@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { createWorkbenchStore, WorkbenchStore } from "@pba/persistence/workbench";
-import { Runtime } from "@pba/runtime";
+import { Runtime, WorkspaceRegistry } from "@pba/runtime";
 import { claimLocalOwner } from "./ownership.ts";
 import { WorkspacePages } from "./pages.ts";
 import { type GatewayBoundary, gatewayServer } from "./server.ts";
@@ -24,11 +25,11 @@ export async function runGateway(boundary?: GatewayBoundary) {
     if (!lock.rows[0]?.ok) throw new Error("Workbench gateway already running");
     releaseOwner = () => owner.release();
   }
-  const runtime = new Runtime(
-    store,
-    process.env.PBA_WORKSPACE_ID ?? "00000000-0000-4000-8000-000000000001",
-    randomUUID,
-  );
+  const defaultWorkspaceId = process.env.PBA_WORKSPACE_ID ?? "00000000-0000-4000-8000-000000000001";
+  const runtime = new Runtime(store, defaultWorkspaceId, randomUUID);
+  const projectRoot = process.env.PBA_PROJECT_ROOT?.trim() || process.cwd();
+  const dataDir = process.env.PBA_DATA_DIR?.trim() || path.join(projectRoot, ".data");
+  const registry = new WorkspaceRegistry({ dataDir, defaultWorkspaceId });
   const origin = process.env.PBA_MOCK_ORIGIN;
   if (origin && new URL(origin).hostname !== "127.0.0.1") throw new Error("Fixture origin must be local");
   const local = origin ? [new URL(origin).origin] : [];
@@ -76,7 +77,7 @@ export async function runGateway(boundary?: GatewayBoundary) {
   );
   await claimLocalOwner(pages.root, pages.ownerId);
   await pages.initialize(process.env.PBA_DESKTOP_BRIDGE_FILE);
-  const server = gatewayServer(runtime, pages, token, boundary);
+  const server = gatewayServer(runtime, pages, token, boundary, { registry });
   await server.listen({ host: "127.0.0.1", port: Number(process.env.PBA_WORKBENCH_GATEWAY_PORT ?? 34101) });
   let closing = false;
   async function close() {

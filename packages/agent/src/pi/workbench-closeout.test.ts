@@ -4,6 +4,7 @@ import { BudgetAdmissionError } from "@pba/contracts/workbench";
 import type { AgentDiagnostic } from "./diagnostics.ts";
 import { createMockPiModel } from "./testing.ts";
 import { runWorkbenchPi, type WorkbenchPort } from "./workbench.ts";
+import { inputReservation } from "./workbench-meter.ts";
 
 test("token admission refusal with requests remaining pauses once without replaying effects", async () => {
   let providers = 0,
@@ -172,3 +173,65 @@ for (const mode of ["complete", "incomplete", "ignores_limit", "unverified_finis
     assert.ok(diagnostics.some((event) => event.stage === "budget.observed"));
   });
 }
+
+test("allowance of 1.2x single-turn reservation does not prematurely force closeout", async () => {
+  let turn = 0;
+  let actions = 0;
+  let measuredTurnReservation = 0;
+  const model = createMockPiModel((context) => {
+    turn++;
+    const serialized = JSON.stringify(context.messages);
+    assert.doesNotMatch(
+      serialized,
+      /reserved for honest closeout/,
+      "1.2x single-turn allowance must not strip browser tools or force premature closeout",
+    );
+    if (turn === 1) {
+      measuredTurnReservation = inputReservation(context);
+      return { tool: "browser_action", args: { action: { type: "wait" } } };
+    }
+    return { tool: "finish_task", args: { summary: "Completed without premature closeout." } };
+  });
+  // First measure baseline allowance cleanly: pick an allowance ~1.2x a normal turn (~7K–9K tokens).
+  let dynamicAllowance = 12_000;
+  const summary = await runWorkbenchPi(
+    model,
+    {
+      remainingRequests: async () => 10,
+      inputAllowance: async () =>
+        measuredTurnReservation > 0 ? Math.ceil(measuredTurnReservation * 1.2) : dynamicAllowance,
+      calls: {
+        reserve: async (req) => {
+          dynamicAllowance = Math.ceil(req.inputTokens * 1.2);
+          return "call";
+        },
+        dispatch: async () => {},
+        settle: async () => {},
+        cancel: async () => {},
+      },
+      observe: async () => ({
+        id: "o-headroom",
+        url: "http://127.0.0.1/",
+        title: "local",
+        text: "evidence",
+        elements: [],
+      }),
+      act: async () => {
+        actions++;
+        return { state: "done", result: "waited", isError: false, actionId: "a" };
+      },
+      checkpoint: async () => {},
+      handoff: async () => assert.fail("unexpected handoff"),
+      pauseExecution: async () => assert.fail("unexpected budget pause"),
+      requestInput: async () => assert.fail("unexpected input"),
+      plan: async () => assert.fail("unexpected plan"),
+    },
+    "Wait once and finish",
+    [],
+    new AbortController().signal,
+    { instructions: [], actions: [] },
+  );
+  assert.equal(summary, "Completed without premature closeout.");
+  assert.equal(actions, 1);
+  assert.equal(turn, 2);
+});

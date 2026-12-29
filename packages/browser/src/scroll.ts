@@ -8,7 +8,10 @@ export async function scrollPage(page: Page, direction: "up" | "down", pixels: n
     ({ direction, pixels }) => {
       const root = document.scrollingElement ?? document.documentElement;
       let selected = root;
-      let best = root.scrollHeight > root.clientHeight + 1 ? innerWidth * innerHeight : 0;
+      const rootOverflow = Math.max(0, root.scrollHeight - root.clientHeight);
+      // Modern SPA forms often have a tiny accidental document overflow (e.g. 10-40px)
+      // while the real scrollable content lives in an inner overflow container.
+      let best = rootOverflow > 80 ? innerWidth * innerHeight : rootOverflow > 1 ? 1 : 0;
       const roots: (Document | ShadowRoot)[] = [document];
       let inspected = 0;
       for (const scope of roots) {

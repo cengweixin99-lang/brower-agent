@@ -38,6 +38,7 @@ export class Billing {
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       requests: 0,
       unknownRequests: 0,
+      additionalRequests: budget.additionalRequests ?? 0,
       overrun: false,
     };
     for (const call of (await tx.list("modelCalls")).filter((c) => c.runId === runId)) {

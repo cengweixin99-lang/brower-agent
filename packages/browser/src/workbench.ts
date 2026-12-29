@@ -11,6 +11,7 @@ import type {
 } from "@pba/contracts/workbench";
 import { RuntimeError } from "@pba/contracts/workbench";
 import type { Frame, Page } from "playwright";
+import { captureAriaSnapshot, fuseAriaSnapshot } from "./a11y.ts";
 import {
   acceptedAttachments,
   applicationBaseline,
@@ -32,8 +33,9 @@ import {
 } from "./forms.ts";
 import { interactionFacts } from "./interaction-facts.ts";
 import { ObservationError, PageObservations } from "./observations.ts";
+import { type BatchNodeItem, inspectFrameBatch } from "./observe-batch.ts";
 import { moveAgentPointer, visibleClickPosition } from "./pointer.ts";
-import { recruitControl, recruitFieldName, recruitValidationError } from "./recruit-form.ts";
+import { recruitControl, recruitFieldName } from "./recruit-form.ts";
 import { scrollPage } from "./scroll.ts";
 import {
   SearchVerificationError,
@@ -57,6 +59,53 @@ export interface ScreenshotAnnotation {
   elementId: string;
   role: string;
   name: string;
+}
+
+// Self-contained DOM helper serialized into the page by Playwright.
+function resolveFileInput(node: Element): HTMLInputElement | null {
+  if (node instanceof HTMLInputElement) return node.type === "file" ? node : null;
+  if (node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement) return null;
+  if (node instanceof HTMLLabelElement && node.control instanceof HTMLInputElement)
+    return node.control.type === "file" ? node.control : null;
+  const inner = node.querySelectorAll<HTMLInputElement>('input[type="file"]');
+  if (inner.length === 1) return inner[0] ?? null;
+  let parent = node.parentElement;
+  for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
+    if (parent.matches("form,main,section,article,body,html")) break;
+    if (parent.querySelectorAll('input:not([type="file"]):not([type="hidden"]),textarea,select').length > 0)
+      break;
+    const nearby = parent.querySelectorAll<HTMLInputElement>('input[type="file"]');
+    if (nearby.length === 1) return nearby[0] ?? null;
+  }
+  return null;
+}
+
+function hasFileInputTarget(node: Element): boolean {
+  if (node instanceof HTMLInputElement) return node.type === "file";
+  if (node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement) return false;
+  if (node instanceof HTMLLabelElement && node.control instanceof HTMLInputElement)
+    return node.control.type === "file";
+  if (node.querySelectorAll('input[type="file"]').length === 1) return true;
+  let parent = node.parentElement;
+  for (let depth = 0; parent && depth < 3; depth++, parent = parent.parentElement) {
+    if (parent.matches("form,main,section,article,body,html")) break;
+    if (parent.querySelectorAll('input:not([type="file"]):not([type="hidden"]),textarea,select').length > 0)
+      break;
+    if (parent.querySelectorAll('input[type="file"]').length === 1) return true;
+  }
+  return false;
+}
+
+function isUploadTriggerElement(node: Element, label: string): boolean {
+  if (
+    node instanceof HTMLInputElement ||
+    node instanceof HTMLTextAreaElement ||
+    node instanceof HTMLSelectElement
+  )
+    return false;
+  return /上传|更新|替换|重新上传|导入|选择文件|附件|简历|upload|replace|attach|choose file|select file|resume|cv/i.test(
+    label,
+  );
 }
 
 // A workspace is a page group, not a login profile and not a Run.
@@ -216,40 +265,65 @@ export class WorkspacePage {
           elementId: el.elementId,
         },
       }));
-      if (!chat)
-        for (const field of elements) {
-          if (field.role === "link") continue;
-          const node = await this.observations.resolve(field.target).catch(() => null);
-          if (!node) continue;
-          try {
-            const facts = await node.evaluate(interactionFacts);
-            if (facts.secret) continue;
-            const localName = await node.evaluate(recruitFieldName);
-            if (localName) field.name = localName;
-            const recruit = await node.evaluate(recruitControl);
-            const control = recruit?.control ?? (await node.evaluate(controlDescriptor));
-            if (recruit) field.name = recruit.control.label ?? field.name;
-            if (!control && (await node.evaluate(greenhouseToggle))) {
-              const context = await node.evaluate((node) => {
-                const group = node.closest('[role="group"][aria-labelledby]');
-                return (
-                  document
-                    .getElementById(group?.getAttribute("aria-labelledby") ?? "")
-                    ?.textContent?.trim() ?? ""
-                );
-              });
-              if (context) field.name = `${field.name} — ${context}`;
-            }
-            if (control) {
-              control.validationError =
-                (await node.evaluate(recruitValidationError)) ?? control.validationError ?? null;
-              field.control = control;
-              field.value = await this.written.verified(fieldKey(field.target.frameId, control), node);
-            }
-          } finally {
-            await node.dispose();
+      const byFrame = new Map<
+        string,
+        { items: BatchNodeItem[]; byIndex: Map<number, PageState["elements"][number]> }
+      >();
+      for (const field of elements) {
+        const index = Number(field.target.elementId.slice("element-".length));
+        if (!Number.isSafeInteger(index) || index < 0) continue;
+        let bucket = byFrame.get(field.target.frameId);
+        if (!bucket) {
+          bucket = { items: [], byIndex: new Map() };
+          byFrame.set(field.target.frameId, bucket);
+        }
+        bucket.items.push({ index, role: field.role, name: field.name });
+        bucket.byIndex.set(index, field);
+      }
+
+      const [frameResults, ariaTree] = await Promise.all([
+        this.trace("observation.batch", () =>
+          Promise.all(
+            [...byFrame.entries()].map(async ([frameId, bucket]) => ({
+              bucket,
+              rows: await this.observations.evaluateFrameNodes(frameId, inspectFrameBatch, {
+                items: bucket.items,
+                includeControls: !chat,
+              }),
+            })),
+          ),
+        ),
+        !chat ? this.trace("observation.a11y", () => captureAriaSnapshot(this.page)) : Promise.resolve(null),
+      ]);
+
+      const verifyWritten: Array<{ field: PageState["elements"][number]; key: string }> = [];
+      for (const { bucket, rows } of frameResults) {
+        if (!rows) continue;
+        for (const row of rows) {
+          const field = bucket.byIndex.get(row.index);
+          if (!field) continue;
+          if (row.a11y) field.a11y = row.a11y;
+          if (row.secret) continue;
+          if (row.name !== undefined) field.name = row.name;
+          if (row.control) {
+            field.control = row.control;
+            const key = fieldKey(field.target.frameId, row.control);
+            if (this.written.has(key)) verifyWritten.push({ field, key });
           }
         }
+      }
+
+      for (const { field, key } of verifyWritten) {
+        const node = await this.observations.resolve(field.target).catch(() => null);
+        if (!node) continue;
+        try {
+          field.value = await this.written.verified(key, node);
+        } finally {
+          await node.dispose();
+        }
+      }
+
+      const { semanticTree } = !chat ? fuseAriaSnapshot(ariaTree, elements) : {};
       const viewportMarker = "\n[Page excerpt]\n";
       const viewportPrefix =
         p.text.startsWith("[Viewport scroll ") && p.text.includes(viewportMarker)
@@ -264,6 +338,7 @@ export class WorkspacePage {
         truncated: article?.trim() ? viewportPrefix.length + article.length > 16000 : snapshot.truncated,
         chat,
         elements,
+        ...(semanticTree ? { semanticTree } : {}),
       };
       return this.currentPage;
     }
@@ -863,14 +938,21 @@ export class WorkspacePage {
       formText: "",
     };
     let identity: unknown =
-      action.type === "navigate"
+      action.type === "navigate" || action.type === "open_tab"
         ? { type: action.type, url: action.url }
-        : action.type === "read_page"
-          ? { type: action.type, url: action.url, offset: action.offset, hash: action.hash }
-          : null;
+        : action.type === "switch_tab" || action.type === "close_tab"
+          ? { type: action.type, tabId: action.tabId }
+          : action.type === "read_page"
+            ? { type: action.type, url: action.url, offset: action.offset, hash: action.hash }
+            : null;
     if (action.type === "form_plan")
       identity = { type: action.type, fields: action.fields.map(({ field, value }) => ({ field, value })) };
-    let preview = action.type === "navigate" ? action.url : "";
+    let preview =
+      action.type === "navigate" || action.type === "open_tab"
+        ? action.url
+        : action.type === "switch_tab" || action.type === "close_tab"
+          ? action.tabId
+          : "";
     if (action.type === "chat_send") {
       const chat = await this.chat.inspect(action.text);
       identity = { thread: chat.thread, draft: chat.draft, turnId: action.turnId };
@@ -908,16 +990,26 @@ export class WorkspacePage {
         if (["select_option", "set_checked"].includes(action.type) && !control)
           throw new RuntimeError("unsupported_control_action");
         if (action.type === "upload_file") {
-          const file = this.task?.attachments?.find((f) => f.id === action.fileId);
-          if (
-            !file ||
-            !this.task?.application ||
-            control?.kind !== "file" ||
-            ![control.key, control.label, semantics.label].includes(file.field)
-          )
-            throw new RuntimeError("attachment_target_not_authorized");
-          await applicationForm(this.page, this.task.application, element);
-          preview = `${file.name} (${file.sha256})`;
+          const taskFile = this.task?.attachments?.find((f) => f.id === action.fileId);
+          if (taskFile) {
+            if (
+              !this.task?.application ||
+              control?.kind !== "file" ||
+              ![control.key, control.label, semantics.label].includes(taskFile.field)
+            )
+              throw new RuntimeError("attachment_target_not_authorized");
+            await applicationForm(this.page, this.task.application, element);
+            preview = `${taskFile.name} (${taskFile.sha256})`;
+          } else {
+            const conversationFile = this.upload?.file.id === action.fileId ? this.upload.file : undefined;
+            if (!conversationFile) throw new RuntimeError("attachment_target_not_authorized");
+            const hasFileInput = control?.kind === "file" || (await element.evaluate(hasFileInputTarget));
+            const canTriggerChooser =
+              !hasFileInput && (await element.evaluate(isUploadTriggerElement, semantics.label));
+            if (!hasFileInput && !canTriggerChooser)
+              throw new RuntimeError("attachment_target_not_authorized");
+            preview = `${conversationFile.name} (${conversationFile.sha256})`;
+          }
         }
         if (action.type === "submit_application") {
           if (!this.task?.application || semantics.label !== this.task.application.submitLabel)
@@ -1038,7 +1130,9 @@ export class WorkspacePage {
         );
         if (action.type === "click" && data.chatSend && this.chat.supported())
           throw new RuntimeError("use_verified_chat_send");
-        Object.assign(facts, { formText: data.formText }, semantics, { localToggle });
+        Object.assign(facts, { formText: data.formText }, semantics, {
+          localToggle: localToggle || semantics.ordinaryDropdown,
+        });
         identity = {
           target: {
             documentId: action.target.documentId,
@@ -1051,7 +1145,8 @@ export class WorkspacePage {
           application: action.type === "submit_application" ? this.task?.application : undefined,
           attachment:
             action.type === "upload_file"
-              ? this.task?.attachments?.find((f) => f.id === action.fileId)
+              ? (this.task?.attachments?.find((f) => f.id === action.fileId) ??
+                (this.upload?.file.id === action.fileId ? this.upload.file : undefined))
               : undefined,
           request: semantics.secret
             ? "[redacted]"
@@ -1062,12 +1157,17 @@ export class WorkspacePage {
                 : action.type,
           identity: data.identity,
         };
+        const uploadAttachment =
+          action.type === "upload_file"
+            ? (this.task?.attachments?.find((f) => f.id === action.fileId) ??
+              (this.upload?.file.id === action.fileId ? this.upload.file : undefined))
+            : undefined;
         preview = semantics.secret
           ? "敏感内容由用户在官方网页处理"
           : action.type === "fill"
             ? action.text
             : action.type === "upload_file"
-              ? `${this.task?.attachments?.find((f) => f.id === action.fileId)?.name ?? action.fileId} (authorized attachment)`
+              ? `${uploadAttachment?.name ?? action.fileId} (authorized attachment)`
               : action.type === "submit_application"
                 ? `Job ${this.task?.application?.jobId}: ${data.formText}`
                 : data.formText;
@@ -1076,30 +1176,45 @@ export class WorkspacePage {
       }
     }
     // Only hashes cross the gateway. Cookies and storage values stay in memory.
-    const cookies = await this.page
-      .context()
-      .cookies(this.page.url().startsWith("http") ? this.page.url() : undefined);
-    const storage = await this.page.evaluate(() => {
-      try {
-        return JSON.stringify(localStorage);
-      } catch {
-        return "";
-      }
-    });
+    // Read-only navigation/observation actions (L0) never require approval or mutate
+    // remote state; hashing volatile third-party analytics cookies/localStorage from
+    // the current page would falsely invalidate `navigate`/`read_page` on active sites.
+    const includePageSessionState = ![
+      "navigate",
+      "open_tab",
+      "switch_tab",
+      "close_tab",
+      "read_page",
+      "scroll",
+      "wait",
+      "extract",
+    ].includes(action.type);
+    const cookies = includePageSessionState
+      ? await this.page.context().cookies(this.page.url().startsWith("http") ? this.page.url() : undefined)
+      : [];
+    const storage = includePageSessionState
+      ? await this.page.evaluate(() => {
+          try {
+            return JSON.stringify(localStorage);
+          } catch {
+            return "";
+          }
+        })
+      : "";
     const receiptBaseline =
       action.type === "submit_application"
         ? JSON.stringify(await applicationBaseline(this.page, this.task))
         : undefined;
+    const bindingUrl =
+      action.type === "navigate" || action.type === "open_tab" ? action.url : this.page.url();
     const binding: ActionBinding = {
       ...(receiptBaseline === undefined ? {} : { receiptBaseline }),
       ...("target" in action ? { targetKey: await this.observations.identity(action.target) } : {}),
-      url: this.page.url(),
+      url: bindingUrl,
       profileId,
       documentId: "target" in action ? action.target.documentId : action.type,
       fingerprint: createHash("sha256")
-        .update(
-          JSON.stringify({ identity, receiptBaseline, url: this.page.url(), profileId, cookies, storage }),
-        )
+        .update(JSON.stringify({ identity, receiptBaseline, url: bindingUrl, profileId, cookies, storage }))
         .digest("hex"),
       label: facts.label,
       preview,
@@ -1158,6 +1273,8 @@ export class WorkspacePage {
   }
   private async performOnce(action: BrowserAction, dispatch: () => Promise<void>): Promise<string> {
     if (action.type === "fill_section") throw new RuntimeError("section_requires_gateway");
+    if (action.type === "open_tab" || action.type === "switch_tab" || action.type === "close_tab")
+      throw new RuntimeError("tab_action_requires_gateway");
     if (action.type === "verify_application") {
       await dispatch();
       const receipt = await this.receipt();
@@ -1241,13 +1358,65 @@ export class WorkspacePage {
       if (action.type === "upload_file") {
         const upload = this.upload;
         if (!upload || upload.file.id !== action.fileId) throw new RuntimeError("attachment_payload_missing");
-        if ((await this.attachmentState()).find((f) => f.id === action.fileId)?.accepted) {
+        const isTaskAttachment = Boolean(this.task?.attachments?.some((f) => f.id === action.fileId));
+        if (
+          isTaskAttachment &&
+          (await this.attachmentState()).find((f) => f.id === action.fileId)?.accepted
+        ) {
           await dispatch();
           return JSON.stringify({
             kind: "attachment_verification",
             id: action.fileId,
+            fileName: upload.file.name,
             accepted: true,
             skipped: true,
+          });
+        }
+        if (!isTaskAttachment) {
+          const fileInputHandle = await element.evaluateHandle(resolveFileInput);
+          const fileInput = fileInputHandle.asElement();
+          try {
+            if (fileInput) {
+              await dispatch();
+              await fileInput.setInputFiles(
+                { name: upload.file.name, mimeType: upload.file.mimeType, buffer: upload.buffer },
+                { timeout: 5000 },
+              );
+              const selected = await fileInput.evaluate((input, expectedName) => {
+                if (!(input instanceof HTMLInputElement) || input.type !== "file" || !input.files?.length)
+                  return false;
+                return Array.from(input.files).some((file) => file.name === expectedName);
+              }, upload.file.name);
+              if (!selected) throw new RuntimeError("attachment_acceptance_unknown");
+              return JSON.stringify({
+                kind: "attachment_verification",
+                id: action.fileId,
+                fileName: upload.file.name,
+                accepted: true,
+              });
+            }
+          } finally {
+            await fileInputHandle.dispose();
+          }
+          await element.scrollIntoViewIfNeeded({ timeout: 2000 });
+          await element.click({ trial: true, timeout: 3000 });
+          await this.observations.validate(action.target);
+          await dispatch();
+          const [chooser] = await Promise.all([
+            this.page.waitForEvent("filechooser", { timeout: 4000 }),
+            element.click({ timeout: 3000 }),
+          ]);
+          await chooser.setFiles({
+            name: upload.file.name,
+            mimeType: upload.file.mimeType,
+            buffer: upload.buffer,
+          });
+          return JSON.stringify({
+            kind: "attachment_verification",
+            id: action.fileId,
+            fileName: upload.file.name,
+            accepted: true,
+            via: "filechooser",
           });
         }
         await dispatch();
@@ -1258,7 +1427,12 @@ export class WorkspacePage {
         const deadline = performance.now() + 5000;
         do {
           if ((await this.attachmentState()).find((f) => f.id === action.fileId)?.accepted)
-            return JSON.stringify({ kind: "attachment_verification", id: action.fileId, accepted: true });
+            return JSON.stringify({
+              kind: "attachment_verification",
+              id: action.fileId,
+              fileName: upload.file.name,
+              accepted: true,
+            });
           await delay(100);
         } while (performance.now() < deadline);
         throw new RuntimeError("attachment_acceptance_unknown");
@@ -1470,27 +1644,113 @@ export class WorkspacePage {
           await dispatch();
           await element.selectOption({ label: action.text }, { timeout: 3000 });
         } else {
-          const handle = await element.evaluateHandle((node, text) => {
-            const list = document.getElementById(
-              node.getAttribute("aria-controls") ?? node.getAttribute("aria-owns") ?? "",
-            );
-            const choices = Array.from(list?.querySelectorAll('[role="option"]') ?? []).filter(
-              (o) =>
-                o.checkVisibility() &&
-                o.textContent?.trim() === text &&
-                o.getAttribute("aria-disabled") !== "true",
-            );
-            return choices.length === 1 ? choices[0] : null;
-          }, action.text);
-          const option = handle.asElement();
+          const findOption = (targetNode: typeof element, optionText: string) =>
+            targetNode.evaluateHandle((node, text) => {
+              const findIn = (root: Element | null): Element | null => {
+                if (!root?.checkVisibility()) return null;
+                const matches = Array.from(
+                  root.querySelectorAll('[role="option"],li,[class*="option" i]'),
+                ).filter((o) => {
+                  if (
+                    !o.checkVisibility() ||
+                    o.getAttribute("aria-disabled") === "true" ||
+                    o.matches('.disabled,.is-disabled,[class*="disabled" i]')
+                  )
+                    return false;
+                  if (o.querySelector('[role="option"],li')) return false;
+                  // biome-ignore lint/performance/useDomNodeTextContent: Match visible option label.
+                  const label = (o instanceof HTMLElement ? o.innerText : (o.textContent ?? ""))
+                    .replace(/\s+/g, " ")
+                    .trim();
+                  return label === text;
+                });
+                return matches.length === 1 ? (matches[0] ?? null) : null;
+              };
+              const controlled = document.getElementById(
+                node.getAttribute("aria-controls") ?? node.getAttribute("aria-owns") ?? "",
+              );
+              const direct = findIn(controlled);
+              if (direct) return direct;
+              const popups = Array.from(
+                document.querySelectorAll(
+                  '[role="listbox"],.ant-select-dropdown,.arco-select-popup,.el-select-dropdown,.ud__select-dropdown,[class*="select-dropdown" i],[class*="select-popup" i],[class*="select-popover" i],[class*="dropdown-menu" i]',
+                ),
+              ).filter((el) => el.checkVisibility());
+              for (const popup of popups) {
+                const match = findIn(popup);
+                if (match) return match;
+              }
+              return null;
+            }, optionText);
+
+          const isCustomNonInput = await element.evaluate(
+            (node) =>
+              node.getAttribute("role") === "combobox" &&
+              !(
+                node instanceof HTMLInputElement ||
+                node instanceof HTMLSelectElement ||
+                node instanceof HTMLTextAreaElement
+              ),
+          );
+          let handle = await findOption(element, action.text);
+          let option = handle.asElement();
+          let opened = false;
           try {
-            if (!option)
+            if (!option && isCustomNonInput) {
+              await element.scrollIntoViewIfNeeded({ timeout: 2000 });
+              await element.click({ trial: true, timeout: 3000 });
+              await this.observations.validate(action.target);
+              await dispatch();
+              opened = true;
+              await element.click({ timeout: 3000 });
+              const openDeadline = performance.now() + 600;
+              while (!option && performance.now() < openDeadline) {
+                await delay(100);
+                await handle.dispose();
+                handle = await findOption(element, action.text);
+                option = handle.asElement();
+              }
+              if (!option) {
+                const innerInputHandle = await element.evaluateHandle(
+                  (node) =>
+                    Array.from(node.querySelectorAll<HTMLInputElement>("input")).find(
+                      (input) =>
+                        !input.disabled &&
+                        !input.readOnly &&
+                        ["text", "search", ""].includes(input.type) &&
+                        input.checkVisibility(),
+                    ) ?? null,
+                );
+                const innerInput = innerInputHandle.asElement();
+                try {
+                  if (innerInput) {
+                    await innerInput.fill(action.text, { timeout: 3000 });
+                    const filterDeadline = performance.now() + 800;
+                    while (!option && performance.now() < filterDeadline) {
+                      await delay(100);
+                      await handle.dispose();
+                      handle = await findOption(element, action.text);
+                      option = handle.asElement();
+                    }
+                  }
+                } finally {
+                  await innerInputHandle.dispose();
+                }
+              }
+            }
+            if (!option) {
+              if (opened)
+                return "field_unverified: select option missing after opening; inspect available options before selecting";
               throw new RuntimeError(
                 "combobox_options_missing:fill_search_text_then_inspect_and_select_exact_visible_option",
               );
-            await option.click({ trial: true, timeout: 2000 });
-            await this.observations.validate(action.target);
-            await dispatch();
+            }
+            await option.scrollIntoViewIfNeeded({ timeout: 2000 });
+            if (!opened) {
+              await option.click({ trial: true, timeout: 2000 });
+              await this.observations.validate(action.target);
+              await dispatch();
+            }
             await option.click({ timeout: 3000 });
           } finally {
             await handle.dispose();

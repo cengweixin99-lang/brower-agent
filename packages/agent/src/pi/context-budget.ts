@@ -40,11 +40,19 @@ export function estimateTokens(value: unknown): number {
   }
   return Math.ceil((ascii / 3 + other) * 1.15) + 256 + images * IMAGE_TOKEN_ESTIMATE;
 }
+const SOFT_TOKEN_CAP = 24_000;
+const TARGET_TOKEN_CAP = 16_000;
+
 export function contextBudget(window: number, maxOutput: number) {
   const output = Math.min(maxOutput, 4096);
   const margin = Math.max(1024, Math.ceil(window / 8));
   const hard = Math.max(1024, window - output - margin);
-  return { hard, soft: Math.floor(hard * 0.75), target: Math.floor(hard * 0.55), output };
+  return {
+    hard,
+    soft: Math.min(Math.floor(hard * 0.75), SOFT_TOKEN_CAP),
+    target: Math.min(Math.floor(hard * 0.55), TARGET_TOKEN_CAP),
+    output,
+  };
 }
 export function contextTokens(context: TranscriptContext, calibration = 1) {
   return Math.ceil(estimateTokens(collapseSystemMessages(context)) * calibration);

@@ -1,7 +1,12 @@
 import { type Message, normalizeContext, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { ContextPort, ContextSummary, SourceInfo, TokenUsage } from "@pba/contracts/workbench";
 import { contextBudget, contextTokens } from "./context-budget.ts";
-import { pruneOldScreenshots, prunePassiveTranscript } from "./context-projection.ts";
+import {
+  pruneOldScreenshots,
+  prunePassiveTranscript,
+  pruneStaleInspectPairs,
+  pruneSupersededObservations,
+} from "./context-projection.ts";
 import { messageGroups, parseSummary, prefixHash } from "./context-summary.ts";
 import type { PiModel } from "./model.ts";
 import { ModelStreamFailure, streamFailure } from "./model-errors.ts";
@@ -48,7 +53,10 @@ export class ContextManager {
     workspace: Message,
     through: number,
   ): TranscriptContext {
-    const tail = pruneOldScreenshots(prunePassiveTranscript(raw.slice(through), 3), 1);
+    const tail = pruneOldScreenshots(
+      prunePassiveTranscript(pruneSupersededObservations(pruneStaleInspectPairs(raw.slice(through))), 3),
+      1,
+    );
     return normalizeContext({
       ...base,
       messages: [
@@ -96,10 +104,14 @@ export class ContextManager {
     // Pin current instructions and the freshest observation even if they cannot fit.
     // Never summarize them away or falsely ask for browser login.
     const minimum = this.project(base, [], workspace, 0);
-    if (contextTokens(minimum, this.calibration) > budget.hard)
-      throw new Error("context_required_content_too_large");
+    const minimumTokens = contextTokens(minimum, this.calibration);
+    if (minimumTokens > budget.hard) throw new Error("context_required_content_too_large");
+    const uncappedSoft = Math.floor(budget.hard * 0.75);
+    const uncappedTarget = Math.floor(budget.hard * 0.55);
+    const effectiveSoft = Math.min(uncappedSoft, Math.max(budget.soft, minimumTokens + 6000));
+    const effectiveTarget = Math.min(uncappedTarget, Math.max(budget.target, minimumTokens + 2000));
     let compactions = 0;
-    while (estimate > budget.soft || inputReservation(context) > allowance) {
+    while (estimate > effectiveSoft || inputReservation(context) > allowance) {
       const groups = messageGroups(raw.slice(through)).map((g) => ({
         start: g.start + through,
         end: g.end + through,
@@ -121,9 +133,9 @@ export class ContextManager {
         cut = candidate.end;
         // Summarize enough to reach the target, without making a huge summarizer request.
         if (
-          (contextTokens(this.project(base, raw, workspace, cut), this.calibration) < budget.target &&
+          (contextTokens(this.project(base, raw, workspace, cut), this.calibration) < effectiveTarget &&
             inputReservation(this.project(base, raw, workspace, cut)) < allowance * 0.7) ||
-          contextTokens(input, this.calibration) > budget.soft
+          contextTokens(input, this.calibration) > effectiveSoft
         )
           break;
       }

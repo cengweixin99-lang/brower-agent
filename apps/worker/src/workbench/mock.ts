@@ -1,5 +1,40 @@
 import { createMockPiModel } from "@pba/agent/testing";
 import type { PageState } from "@pba/contracts/workbench";
+
+type ProjectedMockPage = Omit<PageState, "elements"> & {
+  elements?: PageState["elements"];
+  tree?: string;
+};
+
+function findMockTarget(
+  page: ProjectedMockPage,
+  name: string,
+  role?: string,
+): { ref: string } | { target: Record<string, string> } | null {
+  const fromElements = page.elements?.find((e) => e.name === name && (!role || e.role === role));
+  if (fromElements) {
+    return {
+      target: {
+        observationId: fromElements.target.observationId,
+        documentId: fromElements.target.documentId,
+        frameId: fromElements.target.frameId,
+        elementId: fromElements.target.elementId,
+      },
+    };
+  }
+  if (!page.tree) return null;
+  const quoted = JSON.stringify(name);
+  for (const line of page.tree.split("\n")) {
+    const trimmed = line.trimStart();
+    if (!trimmed.startsWith("- ")) continue;
+    const prefix = role ? `- ${role} ${quoted} [` : ` ${quoted} [`;
+    if (role ? !trimmed.startsWith(prefix) : !trimmed.includes(prefix)) continue;
+    const match = /\bref=(e\d+)\b/.exec(trimmed);
+    if (match?.[1]) return { ref: match[1] };
+  }
+  return null;
+}
+
 // Explicit fixture provider. This tests Pi/tool plumbing, not model intelligence.
 export function workbenchMock(origin: string, chatPath = "/chat") {
   return createMockPiModel(async (transcript, signal) => {
@@ -11,7 +46,7 @@ export function workbenchMock(origin: string, chatPath = "/chat") {
       throw new Error("missing_observation");
     const { goal, page, progress } = JSON.parse(current.content.slice(current.content.indexOf("\n") + 1)) as {
       goal: string;
-      page: PageState;
+      page: ProjectedMockPage;
       progress: { actions: { type: string; outcome: string | null; result: string | null }[] };
     };
     const finish = (summary: string) => ({
@@ -44,11 +79,11 @@ export function workbenchMock(origin: string, chatPath = "/chat") {
         return finish(`已核实 ${turns.length} 轮实际发送及完整回复：${turns.map((t) => t.reply).join("\n")}`);
       if (next.status !== "pending") return { tool: "browser_action", args: { action: { type: "wait" } } };
       if (page.chat.draft !== next.question) {
-        const field = page.elements.find((e) => e.role === "textbox" && e.name === "向 ChatGPT 提问");
+        const field = findMockTarget(page, "向 ChatGPT 提问", "textbox");
         if (!field) throw new Error("chat_composer_missing");
         return {
           tool: "browser_action",
-          args: { action: { type: "fill", target: { ...field.target }, text: next.question } },
+          args: { action: { type: "fill", ...field, text: next.question } },
         };
       }
       return {
@@ -81,9 +116,9 @@ export function workbenchMock(origin: string, chatPath = "/chat") {
           args: { action: { type: "navigate", url: `${origin}/permissions` } },
         };
       const name = goal.slice("权限测试".length).trim();
-      const button = page.elements.find((e) => e.name === name && e.role === "button");
+      const button = findMockTarget(page, name, "button");
       if (!button) throw new Error("fixture_button_missing");
-      return { tool: "browser_action", args: { action: { type: "click", target: { ...button.target } } } };
+      return { tool: "browser_action", args: { action: { type: "click", ...button } } };
     }
     if (goal.includes("保持运行")) {
       await new Promise<void>((resolve) => {
@@ -105,7 +140,7 @@ export function workbenchMock(origin: string, chatPath = "/chat") {
         tool: "request_handoff",
         args: { prompt: "请在右侧网页点击模拟登录，完成后点击继续执行。无需在对话中发送密码。" },
       };
-    const field = page.elements.find((e) => e.name === "草稿");
+    const field = findMockTarget(page, "草稿");
     if (!field) throw new Error("fixture_field_missing");
     const results = transcript.messages.filter((m) => m.role === "toolResult");
     const last = results.at(-1);
@@ -138,8 +173,8 @@ export function workbenchMock(origin: string, chatPath = "/chat") {
     if (draft && action?.type !== "fill" && !alreadyFilled)
       return {
         tool: "browser_action",
-        args: { action: { type: "fill", target: { ...field.target }, text: draft } },
+        args: { action: { type: "fill", ...field, text: draft } },
       };
-    return { tool: "browser_action", args: { action: { type: "extract", target: { ...field.target } } } };
+    return { tool: "browser_action", args: { action: { type: "extract", ...field } } };
   });
 }

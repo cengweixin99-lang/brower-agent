@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import Fastify from "fastify";
 import { traceHttp } from "./http.ts";
-import { context, span, type TraceEvent, traceHeaders } from "./index.ts";
+import { context, safeAttributes, span, type TraceEvent, traceHeaders } from "./index.ts";
 
 test("trace propagation, concurrency isolation, errors, privacy and report", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pba-trace-"));
@@ -159,4 +159,36 @@ test("trace propagation, concurrency isolation, errors, privacy and report", asy
     else process.env.PBA_TRACE_ENABLED = enabled;
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("safeAttributes preserves action names for all browser action and workspace tool types", () => {
+  for (const action of [
+    "navigate",
+    "open_tab",
+    "switch_tab",
+    "close_tab",
+    "click",
+    "fill",
+    "fill_section",
+    "form_plan",
+    "verify_form",
+    "select_option",
+    "set_checked",
+    "upload_file",
+    "submit_application",
+    "verify_application",
+    "read_page",
+    "inspect_page",
+    "capture_screenshot",
+    "write_workspace_file",
+    "list_workspace_files",
+    "read_workspace_file",
+  ]) {
+    assert.equal(
+      safeAttributes({ action, outcome: "succeeded" }).action,
+      action,
+      `expected action ${action}`,
+    );
+  }
+  assert.equal(safeAttributes({ action: "untrusted_secret_value" }).action, undefined);
 });
